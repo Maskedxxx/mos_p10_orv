@@ -12,7 +12,8 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import config, runner, trace
-from app.contracts import ActPassportOutput, DialogTurn, GarantTurn, HypothesisSetOutput, MergeOutput, RequestOutput, VerdictOutput
+from app.contracts import ActPassportOutput, DialogTurn, GarantTurn, HypothesisSetOutput, NoDataHypothesisSetOutput, MergeOutput, RequestOutput, VerdictOutput
+from app.operations import RecheckComparison
 from app.nodes.verdicts import INDICATOR_OUTPUT
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -219,7 +220,8 @@ def test_usage_marks_run_cost_as_unknown(codex, tmp_runs_dir, monkeypatch):
 
 
 OUTPUTS = [ActPassportOutput, VerdictOutput, *INDICATOR_OUTPUT.values(), HypothesisSetOutput,
-           MergeOutput, RequestOutput, DialogTurn, GarantTurn]
+           NoDataHypothesisSetOutput, MergeOutput, RequestOutput, DialogTurn, GarantTurn,
+           RecheckComparison, runner._TextReply]
 
 
 @pytest.mark.parametrize("model", OUTPUTS, ids=lambda m: m.__name__)
@@ -229,8 +231,11 @@ def test_output_schema_keeps_contract_rules(model):
     assert original == model.model_json_schema(), "нельзя менять исходную схему"
     def check(before, after):
         if isinstance(before, dict):
+            wrapped_ref = "$ref" in before and "$ref" not in after
+            if wrapped_ref:
+                assert after["anyOf"] == [{"$ref": before["$ref"]}]
             for key, value in before.items():
-                if key not in ("default", "required", "additionalProperties"):
+                if key not in ("default", "required", "additionalProperties") and not (key == "$ref" and wrapped_ref):
                     assert key in after
                     check(value, after[key])
             if "properties" in after:
@@ -250,6 +255,32 @@ def test_call_text_uses_same_codex_contract_loop(codex, tmp_runs_dir, monkeypatc
     result = runner.call_text("ответь коротко", "акт", run_id="probe",
                               trace_name="text.raw.json", allowed_tools=[])
     assert result.ok and result.value == "готово" and result.cost_known is False
+
+
+def test_schema_preserves_description_on_referenced_field():
+    original = {
+        "$defs": {"Text": {"type": "string"}},
+        "type": "object",
+        "properties": {
+            "first": {"$ref": "#/$defs/Text", "description": "Первое описание"},
+            "second": {"$ref": "#/$defs/Text", "description": "Другое описание"},
+            "plain": {"$ref": "#/$defs/Text"},
+        },
+    }
+    schema = runner.codex_output_schema(original)
+    assert schema["properties"]["first"] == {
+        "anyOf": [{"$ref": "#/$defs/Text"}], "description": "Первое описание"
+    }
+    assert schema["properties"]["second"] == {
+        "anyOf": [{"$ref": "#/$defs/Text"}], "description": "Другое описание"
+    }
+    assert schema["properties"]["plain"] == {"$ref": "#/$defs/Text"}
+    assert original["properties"]["first"]["$ref"] == "#/$defs/Text"
+
+
+def test_schema_rejects_reference_combined_with_anyof():
+    with pytest.raises(ValueError, match="одновременно"):
+        runner.codex_output_schema({"$ref": "#/$defs/Text", "anyOf": [{"type": "string"}]})
 
 
 def test_schema_preserves_property_literally_named_default():

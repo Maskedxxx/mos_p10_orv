@@ -681,6 +681,10 @@ def codex_output_schema(schema: dict[str, Any]) -> dict[str, Any]:
         if "properties" in result:
             result["additionalProperties"] = False
             result["required"] = list(result["properties"])
+        if "$ref" in result and len(result) > 1:
+            if "anyOf" in result:
+                raise ValueError("Codex: одновременно $ref и anyOf в одной схеме не поддерживаются")
+            result["anyOf"] = [{"$ref": result.pop("$ref")}]
         return result
     return convert(schema)
 
