@@ -31,6 +31,10 @@
 from __future__ import annotations
 
 import datetime
+import os
+import signal
+import sys
+from contextlib import nullcontext
 import json
 import re
 import secrets
@@ -177,7 +181,63 @@ def _start_busy(chat_id: str, state: str) -> None:
 
 # ---- Документы беседы ----
 
-def add_document(chat_id: str, filename: str, data: bytes, session: str | None = None) -> int:
+class DocumentCancelled(Exception):
+    """Пользователь отменил загрузку или чтение документа."""
+
+
+class DocumentRead:
+    """Отмена одного чтения и защита от отмены уже сохранённого документа."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.committed = False
+        self.process: subprocess.Popen | None = None
+
+    def cancel(self) -> bool:
+        with self.lock:
+            if self.committed:
+                return False
+            self.cancelled = True
+            if self.process and self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            return True
+
+
+def _read_cancellable(src: Path, rid: str, task: DocumentRead) -> str:
+    # Отдельный процесс позволяет остановить Docling вместе с его дочерними процессами.
+    code = ("import sys; from app.nodes.convert import convert_to_markdown; "
+            "convert_to_markdown(sys.argv[1], sys.argv[2])")
+    with tempfile.TemporaryFile(mode="w+t") as errors:
+        with task.lock:
+            if task.cancelled:
+                raise DocumentCancelled()
+            task.process = subprocess.Popen([sys.executable, "-c", code, str(src), rid],
+                                            cwd=config.PROJECT_ROOT, stdout=errors, stderr=errors,
+                                            start_new_session=True)
+        while True:
+            try:
+                task.process.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if task.cancelled:
+                    try:
+                        os.killpg(task.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        if task.cancelled:
+            raise DocumentCancelled()
+        if task.process.returncode:
+            errors.seek(0)
+            raise RuntimeError(errors.read()[-500:])
+    return (run_dir(rid) / DOCUMENT_FILE).read_text(encoding="utf-8")
+
+
+def add_document(chat_id: str, filename: str, data: bytes, session: str | None = None,
+                 task: DocumentRead | None = None) -> int:
     """
     Приложить документ: сохранить, прочитать шагом чтения сервиса (как акт прогона), текст — в docs/NN.md.
     Следующий ход начинает новую сессию CLI: текст документов — в её системном промпте. Выход: число знаков.
@@ -185,12 +245,13 @@ def add_document(chat_id: str, filename: str, data: bytes, session: str | None =
     """
     _start_busy(chat_id, "читает документ")
     try:
-        return _add_document(chat_id, filename, data, session)
+        return _add_document(chat_id, filename, data, session, task)
     finally:
         _set_busy(chat_id, None)
 
 
-def _add_document(chat_id: str, filename: str, data: bytes, session: str | None) -> int:
+def _add_document(chat_id: str, filename: str, data: bytes, session: str | None,
+                  task: DocumentRead | None = None) -> int:
     rid = chat_run_id(chat_id)
     root = run_dir(rid)
     info = chat_info(chat_id)
@@ -201,21 +262,34 @@ def _add_document(chat_id: str, filename: str, data: bytes, session: str | None)
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(data)
     try:
-        text = convert_to_markdown(src, rid)
+        text = _read_cancellable(src, rid, task) if task else convert_to_markdown(src, rid)
+    except DocumentCancelled:
+        src.unlink(missing_ok=True)
+        (root / DOCUMENT_FILE).unlink(missing_ok=True)
+        log_event(rid, "garant_document_cancelled", file=filename)
+        raise
     except Exception as error:   # повреждён, под паролем, пустой — человеку понятная причина, техника — в журнал
         log_event(rid, "garant_document_failed", file=filename, error=str(error)[:300])
         src.unlink(missing_ok=True)
         raise ValueError(f"Не удалось прочитать файл «{filename}»: возможно, он повреждён, защищён паролем "
                          "или это скан без текста. Пересохраните его в Word как .docx и загрузите снова.") from None
-    (root / DOCS / f"{n:02d}.md").write_text(text, encoding="utf-8")
-    (root / DOCUMENT_FILE).unlink(missing_ok=True)   # шаг чтения пишет его по привычке прогона — здесь не нужен
-    docs.append(GarantDocument(n=n, name=filename, chars=len(text), at=_now()))
-    _update_info(chat_id, documents=docs, title=info.title or Path(filename).stem, next_document_number=n + 1)
-    # Новый документ — в системном промпте новой сессии: старую больше не продолжаем
-    archive_cli_session(root / SESSION)
-    append_chat(chat_id, "сервис", f"Документ «{filename}» приложен: {len(text):,} знаков текста.".replace(",", " "),
-                mark="документ", session=session)
-    log_event(rid, "garant_document_added", file=filename, chars=len(text))
+    with task.lock if task else nullcontext():
+        if task and task.cancelled:
+            src.unlink(missing_ok=True)
+            (root / DOCUMENT_FILE).unlink(missing_ok=True)
+            log_event(rid, "garant_document_cancelled", file=filename)
+            raise DocumentCancelled()
+        (root / DOCS / f"{n:02d}.md").write_text(text, encoding="utf-8")
+        (root / DOCUMENT_FILE).unlink(missing_ok=True)   # шаг чтения пишет его по привычке прогона — здесь не нужен
+        docs.append(GarantDocument(n=n, name=filename, chars=len(text), at=_now()))
+        _update_info(chat_id, documents=docs, title=info.title or Path(filename).stem, next_document_number=n + 1)
+        # Новый документ — в системном промпте новой сессии: старую больше не продолжаем
+        archive_cli_session(root / SESSION)
+        append_chat(chat_id, "сервис", f"Документ «{filename}» приложен: {len(text):,} знаков текста.".replace(",", " "),
+                    mark="документ", session=session)
+        log_event(rid, "garant_document_added", file=filename, chars=len(text))
+        if task:
+            task.committed = True
     return len(text)
 
 
