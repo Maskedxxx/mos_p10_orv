@@ -31,6 +31,12 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import shutil
+import os
+import signal
+import sys
+from contextlib import nullcontext
 import json
 import re
 import secrets
@@ -40,12 +46,12 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app import garant_limits, trace, config
+from app import garant_limits, trace, config, doc_edit
 from app.chat_common import (
     CHAT_WHO, GARANT_OFF_NOTE, GARANT_TOOLS, NEW_SESSION_INSTRUCTION, SESSION_GONE, append_chat_file, read_chat_file,
     tool_step_text, turn_tools,
 )
-from app.config import ALLOWED_TOOLS_WEB, DIALOG_MODEL, GARANT_MAX_PARALLEL_TURNS, HISTORY_MESSAGES, PROMPT_GARANT_CHAT
+from app.config import ALLOWED_TOOLS_WEB, DIALOG_MODEL, GARANT_MAX_PARALLEL_TURNS, HISTORY_MESSAGES, PROMPT_GARANT_CHAT, GARANT_MCP_CONFIG
 from app.chat_common import ChatUsage, archive_cli_session, cli_result_fields, resume_arguments, session_reset_reason
 from app.contracts import (
     ChatEntry, CliSession, GarantChatInfo, GarantDocument, GarantFile, GarantTable, GarantTurn,
@@ -61,6 +67,7 @@ SESSION = "session.json"
 FILES = "files"
 DOCS = "docs"
 FILE_FORMATS = ("docx", "xlsx", "md", "pdf")
+DOC_TOOLS = ["mcp__p10doc__list_documents", "mcp__p10doc__read_document"]
 _CHAT_ID_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
 
 _SLOTS = threading.BoundedSemaphore(GARANT_MAX_PARALLEL_TURNS)
@@ -177,7 +184,63 @@ def _start_busy(chat_id: str, state: str) -> None:
 
 # ---- Документы беседы ----
 
-def add_document(chat_id: str, filename: str, data: bytes, session: str | None = None) -> int:
+class DocumentCancelled(Exception):
+    """Пользователь отменил загрузку или чтение документа."""
+
+
+class DocumentRead:
+    """Отмена одного чтения и защита от отмены уже сохранённого документа."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.committed = False
+        self.process: subprocess.Popen | None = None
+
+    def cancel(self) -> bool:
+        with self.lock:
+            if self.committed:
+                return False
+            self.cancelled = True
+            if self.process and self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            return True
+
+
+def _read_cancellable(src: Path, rid: str, task: DocumentRead) -> str:
+    # Отдельный процесс позволяет остановить Docling вместе с его дочерними процессами.
+    code = ("import sys; from app.nodes.convert import convert_to_markdown; "
+            "convert_to_markdown(sys.argv[1], sys.argv[2])")
+    with tempfile.TemporaryFile(mode="w+t") as errors:
+        with task.lock:
+            if task.cancelled:
+                raise DocumentCancelled()
+            task.process = subprocess.Popen([sys.executable, "-c", code, str(src), rid],
+                                            cwd=config.PROJECT_ROOT, stdout=errors, stderr=errors,
+                                            start_new_session=True)
+        while True:
+            try:
+                task.process.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if task.cancelled:
+                    try:
+                        os.killpg(task.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        if task.cancelled:
+            raise DocumentCancelled()
+        if task.process.returncode:
+            errors.seek(0)
+            raise RuntimeError(errors.read()[-500:])
+    return (run_dir(rid) / DOCUMENT_FILE).read_text(encoding="utf-8")
+
+
+def add_document(chat_id: str, filename: str, data: bytes, session: str | None = None,
+                 task: DocumentRead | None = None) -> int:
     """
     Приложить документ: сохранить, прочитать шагом чтения сервиса (как акт прогона), текст — в docs/NN.md.
     Следующий ход начинает новую сессию CLI: текст документов — в её системном промпте. Выход: число знаков.
@@ -185,12 +248,13 @@ def add_document(chat_id: str, filename: str, data: bytes, session: str | None =
     """
     _start_busy(chat_id, "читает документ")
     try:
-        return _add_document(chat_id, filename, data, session)
+        return _add_document(chat_id, filename, data, session, task)
     finally:
         _set_busy(chat_id, None)
 
 
-def _add_document(chat_id: str, filename: str, data: bytes, session: str | None) -> int:
+def _add_document(chat_id: str, filename: str, data: bytes, session: str | None,
+                  task: DocumentRead | None = None) -> int:
     rid = chat_run_id(chat_id)
     root = run_dir(rid)
     info = chat_info(chat_id)
@@ -201,21 +265,34 @@ def _add_document(chat_id: str, filename: str, data: bytes, session: str | None)
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(data)
     try:
-        text = convert_to_markdown(src, rid)
+        text = _read_cancellable(src, rid, task) if task else convert_to_markdown(src, rid)
+    except DocumentCancelled:
+        src.unlink(missing_ok=True)
+        (root / DOCUMENT_FILE).unlink(missing_ok=True)
+        log_event(rid, "garant_document_cancelled", file=filename)
+        raise
     except Exception as error:   # повреждён, под паролем, пустой — человеку понятная причина, техника — в журнал
         log_event(rid, "garant_document_failed", file=filename, error=str(error)[:300])
         src.unlink(missing_ok=True)
         raise ValueError(f"Не удалось прочитать файл «{filename}»: возможно, он повреждён, защищён паролем "
                          "или это скан без текста. Пересохраните его в Word как .docx и загрузите снова.") from None
-    (root / DOCS / f"{n:02d}.md").write_text(text, encoding="utf-8")
-    (root / DOCUMENT_FILE).unlink(missing_ok=True)   # шаг чтения пишет его по привычке прогона — здесь не нужен
-    docs.append(GarantDocument(n=n, name=filename, chars=len(text), at=_now()))
-    _update_info(chat_id, documents=docs, title=info.title or Path(filename).stem, next_document_number=n + 1)
-    # Новый документ — в системном промпте новой сессии: старую больше не продолжаем
-    archive_cli_session(root / SESSION)
-    append_chat(chat_id, "сервис", f"Документ «{filename}» приложен: {len(text):,} знаков текста.".replace(",", " "),
-                mark="документ", session=session)
-    log_event(rid, "garant_document_added", file=filename, chars=len(text))
+    with task.lock if task else nullcontext():
+        if task and task.cancelled:
+            src.unlink(missing_ok=True)
+            (root / DOCUMENT_FILE).unlink(missing_ok=True)
+            log_event(rid, "garant_document_cancelled", file=filename)
+            raise DocumentCancelled()
+        (root / DOCS / f"{n:02d}.md").write_text(text, encoding="utf-8")
+        (root / DOCUMENT_FILE).unlink(missing_ok=True)   # шаг чтения пишет его по привычке прогона — здесь не нужен
+        docs.append(GarantDocument(n=n, name=filename, chars=len(text), at=_now()))
+        _update_info(chat_id, documents=docs, title=info.title or Path(filename).stem, next_document_number=n + 1)
+        # Новый документ — в системном промпте новой сессии: старую больше не продолжаем
+        archive_cli_session(root / SESSION)
+        append_chat(chat_id, "сервис", f"Документ «{filename}» приложен: {len(text):,} знаков текста.".replace(",", " "),
+                    mark="документ", session=session)
+        log_event(rid, "garant_document_added", file=filename, chars=len(text))
+        if task:
+            task.committed = True
     return len(text)
 
 
@@ -253,16 +330,31 @@ def remove_document(chat_id: str, number: int, session: str | None = None) -> No
 
 
 def shared_context(chat_id: str) -> str:
-    """Системный промпт сессии: промпт 08 и тексты приложенных документов."""
+    """Инструкция и список Word; остальные приложенные документы — текстом как прежде."""
     root = run_dir(chat_run_id(chat_id))
     parts = [PROMPT_GARANT_CHAT.read_text(encoding="utf-8").rstrip() + "\n"]
     docs = chat_info(chat_id).documents
     if not docs:
         parts.append("## ДОКУМЕНТЫ ПОЛЬЗОВАТЕЛЯ\n\nПользователь пока не приложил документов.\n")
     for d in docs:
-        text = (root / DOCS / f"{d.n:02d}.md").read_text(encoding="utf-8")
-        parts.append(f"## ДОКУМЕНТ ПОЛЬЗОВАТЕЛЯ {d.n}: «{d.name}»\n\n{text}\n")
+        if d.name.lower().endswith(".docx"):
+            _, _, version = doc_edit.current(root, d.n)
+            parts.append(f"## WORD-ДОКУМЕНТ {d.n}: «{d.name}», версия {version}. Текст читай через p10doc.\n")
+        else:
+            text = (root / DOCS / f"{d.n:02d}.md").read_text(encoding="utf-8")
+            parts.append(f"## ДОКУМЕНТ ПОЛЬЗОВАТЕЛЯ {d.n}: «{d.name}»\n\n{text}\n")
     return "\n".join(parts)
+
+
+def document_mcp_config(chat_id: str, with_garant: bool) -> str:
+    root = run_dir(chat_run_id(chat_id)).resolve()
+    servers = json.loads(GARANT_MCP_CONFIG.read_text(encoding="utf-8"))["mcpServers"] if with_garant else {}
+    servers["p10doc"] = {"type": "stdio", "command": sys.executable,
+                         "args": [str(config.PROJECT_ROOT / "app" / "mcp_doc.py")],
+                         "env": {"P10_CHAT_DIR": str(root)}}
+    path = root / "doc_mcp.json"
+    path.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False), encoding="utf-8")
+    return str(path)
 
 
 # ---- Ход агента ----
@@ -330,13 +422,16 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
     note = "" if garant else GARANT_OFF_NOTE
     if not garant:
         log_event(rid, "garant_unavailable", who="помощник", reason="нет рабочего файла токена Гаранта")
+    context = shared_context(chat_id)
+    revision = hashlib.sha256(context.encode("utf-8")).hexdigest()
     common = dict(run_id=rid, allowed_tools=ALLOWED_TOOLS_WEB, timeout_s=timeout_s, model=DIALOG_MODEL,
-                  shared_context=shared_context(chat_id), mcp_tools=GARANT_TOOLS if garant else None,
-                  short_cache_ttl=False)   # кэш 1 час: человек думает между сообщениями дольше 5 минут
+                  shared_context=context, mcp_tools=(GARANT_TOOLS if garant else []) + DOC_TOOLS,
+                  mcp_config=document_mcp_config(chat_id, garant), short_cache_ttl=False)   # кэш 1 час: человек думает между сообщениями дольше 5 минут
     cli = _load_session(chat_id)
-    if cli is not None and session_reset_reason(cli):
+    reset_reason = (session_reset_reason(cli) or ("изменился документ или инструкция" if cli.context_revision != revision else None)) if cli else None
+    if cli is not None and reset_reason:
         archive_cli_session(run_dir(rid) / SESSION)
-        log_event(rid, "cli_session_reset", previous=cli.backend, backend=config.LLM_BACKEND, reason=session_reset_reason(cli))
+        log_event(rid, "cli_session_reset", previous=cli.backend, backend=config.LLM_BACKEND, reason=reset_reason)
         cli = None
     cost = 0.0
     usage = ChatUsage()
@@ -373,22 +468,45 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
         append_chat(chat_id, "ассистент", reply, **usage.fields(), mark="сбой", steps=steps or None)
         return TurnResult(reply=reply, ok=False, cost_usd=cost, cost_known=usage.cost_known)
     if cli is not None:
-        _write_json(run_dir(rid) / SESSION, cli.model_copy(update={"last_turn": _now(), **cli_result_fields(result)})
+        _write_json(run_dir(rid) / SESSION, cli.model_copy(update={"last_turn": _now(), "context_revision": revision, **cli_result_fields(result)})
                     .model_dump(mode="json", exclude_none=True))
     value = result.value
     files, failed = [], []
-    for spec in value.files:
+    reply = value.reply
+    if value.edits:
+        target = None
+        try:
+            target, version, name, changes = doc_edit.apply(run_dir(rid), value.edits)
+            folder = run_dir(rid) / FILES
+            folder.mkdir(parents=True, exist_ok=True)
+            output = _free_path(folder, _safe_name(f"{Path(name).stem} — версия {version}"), "docx")
+            shutil.copyfile(target, output)
+            files.append({"name": output.name, "format": "docx"})
+            lines = [f"Документ «{name}» изменён. Версия {version}."]
+            for change in changes:
+                if change["before"]:
+                    lines.append(f"Было: {change['before']}")
+                if change["after"]:
+                    lines.append(f"Стало: {change['after']}")
+            reply = "\n\n".join(lines)
+            log_event(rid, "garant_word_edited", file=name, version=version, edits=len(changes))
+        except (ValueError, OSError) as error:
+            if target is not None:
+                target.unlink(missing_ok=True)
+            reply = f"Не удалось изменить документ: {error}. Прежняя версия сохранена."
+            log_event(rid, "garant_word_edit_failed", error=str(error)[:300])
+    for spec in ([] if value.edits else value.files):
         try:
             files.append(render_file(chat_id, spec))
         except Exception as error:   # файл не собрался — ответ всё равно показываем, о файле — строкой сервиса
             log_event(rid, "garant_file_failed", name=spec.name, format=spec.format, error=str(error)[:300])
             failed.append(f"{spec.name}.{spec.format}")
-    append_chat(chat_id, "ассистент", value.reply, sources=value.sources or None, files=files or None,
+    append_chat(chat_id, "ассистент", reply, sources=value.sources or None, files=files or None,
                 steps=steps or None, **usage.fields())
     if failed:
         append_chat(chat_id, "сервис", "Не удалось собрать файл: " + ", ".join(failed)
                     + ". Попросите помощника сделать его ещё раз или в другом формате.", mark="сбой", session=session)
-    return TurnResult(reply=value.reply, ok=True, cost_usd=cost, cost_known=usage.cost_known, files=files)
+    return TurnResult(reply=reply, ok=True, cost_usd=cost, cost_known=usage.cost_known, files=files)
 
 
 # ---- Файлы на скачивание ----

@@ -751,6 +751,7 @@ class _CodexInvocation:
             allowed_methods = {
                 "garant": GARANT_ALL_TOOLS,
                 "p10run": ("list_artifacts", "read_artifact"),
+                "p10doc": ("list_documents", "read_document"),
                 "garantweb": ("garant_web",),
             }
             for tool in mcp_tools:
@@ -802,6 +803,16 @@ class _CodexInvocation:
                     self.mcp_options[prefix + "args"] = source["args"]
                     self.mcp_options[prefix + "env.GARANT_TOKEN"] = ""
                     self.mcp_options[prefix + "tool_timeout_sec"] = 250  # сам инструмент ждёт не больше 240 с
+                elif server == "p10doc":
+                    expected = str(run_dir(run_id).resolve())
+                    if (not re.fullmatch(r"garant/\d{8}_\d{6}_[0-9a-f]{6}", run_id)
+                            or Path(source.get("command", "")).resolve() != Path(sys.executable).resolve()
+                            or source.get("args") != [str(config.PROJECT_ROOT / "app" / "mcp_doc.py")]
+                            or source.get("env") != {"P10_CHAT_DIR": expected}):
+                        raise ValueError("Codex: p10doc должен читать только текущую беседу штатным сервером")
+                    self.mcp_options[prefix + "command"] = source["command"]
+                    self.mcp_options[prefix + "args"] = source["args"]
+                    self.mcp_options[prefix + "env.P10_CHAT_DIR"] = expected
                 else:
                     expected = str(run_dir(run_id).resolve())
                     if (Path(source.get("command", "")).resolve() != Path(sys.executable).resolve()

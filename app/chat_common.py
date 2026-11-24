@@ -168,6 +168,8 @@ def turn_tools(turns_dir: Path, n: int) -> tuple[list[dict], set[str]]:
 # Шаги агента для пользователя (шаг 7): вызов инструмента → строка «что делаю»
 _STEP_TITLES = {
     "mcp__p10run__list_artifacts": "смотрю список файлов результата",
+    "mcp__p10doc__list_documents": "смотрю приложенные Word-документы",
+    "mcp__p10doc__read_document": "читаю нужные места Word-документа",
     "mcp__garant__garant_document_redactions": "смотрю редакции акта в Гаранте",
     "mcp__garant__garant_snippets": "ищу место в документе Гаранта",
     "mcp__garant__garant_sutyazhnik": "ищу судебную практику в Гаранте («Сутяжник»)",

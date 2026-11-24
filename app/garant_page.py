@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import re
+from pathlib import Path
 from collections.abc import Callable
 
 from fastapi import Request
@@ -111,6 +112,10 @@ class _ChatView:
         self._shown_docs = None
         self._sending = False
         self._reading = False
+        self._upload_name = ""
+        self._upload_stage = ""
+        self._upload_message = ""
+        self._upload_task = None
         with ui.column().classes("w-full items-center p-6"):
             with ui.card().classes("w-full max-w-4xl p-6 gap-3"):
                 with ui.row().classes("w-full items-baseline justify-between"):
@@ -127,11 +132,20 @@ class _ChatView:
                         .props(f'accept="{",".join(ACCEPTED_EXTENSIONS)}"')
                         .classes("hidden")
                     )
+                    self._upload.on("added", self._file_selected,
+                                    js_handler="files => emit(files[0]?.name || '')")
                     self._upload.on("failed", lambda: self._upload_failed())
                     self._upload_button = ui.button("Приложить документ", icon="upload_file",
                                                     on_click=lambda: self._upload.run_method("pickFiles")).props(
                         "outline")
                     self._limits = ui.label("").classes("text-xs text-gray-500")
+                with ui.row().classes("w-full items-center gap-2"):
+                    self._upload_spinner = ui.spinner(size="sm").props("color=primary")
+                    self._upload_spinner.set_visibility(False)
+                    self._upload_status = ui.label("").classes("text-sm text-gray-700")
+                    self._upload_cancel = ui.button(icon="close", on_click=self._cancel_upload).props(
+                        "flat round dense aria-label=Отменить").tooltip("Отменить загрузку")
+                    self._upload_cancel.set_visibility(False)
                 with ui.scroll_area().classes("w-full h-[55vh] border rounded") as self._scroll:
                     self._chat = ui.column().classes("w-full gap-2 p-2")
                 self._status = ui.label("").classes("text-sm text-ink")   # 27.10: «идёт» тёмно-серым
@@ -156,8 +170,10 @@ class _ChatView:
             self._shown = len(chat)
             self._render_chat(chat)
         state = garant_chat.busy_state(self._chat_id)
-        if self._reading or state == "читает документ":
-            self._status.set_text("Читаю документ…")
+        if self._reading:
+            self._status.set_text("")
+        elif state == "читает документ":
+            self._status.set_text("Документ загружается в другой вкладке…")
         elif state == "удаляет документ":
             self._status.set_text("Удаляю документ…")
         elif state == "в очереди":
@@ -176,7 +192,10 @@ class _ChatView:
                     ui.label("Документ не приложен — можно спрашивать и без него.").classes("text-sm text-gray-700")
                 for document in docs:
                     with ui.row().classes("w-full items-center gap-2"):
-                        ui.label(f"Документ «{document.name}»").classes("text-sm text-gray-700")
+                        ui.label(f"Документ «{document.name}» — готов").classes("text-sm text-gray-700")
+                        download = ui.button("Скачать исходный", icon="download",
+                                             on_click=lambda d=document: self._download_original(d)).props("flat dense")
+                        download.set_enabled(free)
                         button = ui.button("Удалить", icon="delete_outline",
                                            on_click=lambda d=document: self._confirm_remove(d)).props("flat dense")
                         button.set_enabled(free)
@@ -188,14 +207,55 @@ class _ChatView:
         self._limits.set_text(f"Выгрузок полного текста из Гаранта осталось в этом месяце: {left} (на всех)"
                               if left is not None else "Остаток выгрузок Гаранта узнать не удалось")
 
-    def _begin_upload(self) -> None:
+    def _show_upload_status(self) -> None:
+        name = f"«{self._upload_name}»: " if self._upload_name else ""
+        self._upload_status.set_text(name + self._upload_message)
+        self._upload_spinner.set_visibility(self._upload_stage in ("upload", "reading", "cancelling"))
+        self._upload_cancel.set_visibility(self._upload_stage in ("upload", "reading"))
+
+    def _file_selected(self, event) -> None:
+        self._upload_task = garant_chat.DocumentRead()
+        self._upload_name = str(event.args or "")
+        self._upload_stage = "upload"
+        self._upload_message = "Загружаем документ…"
         self._reading = True
+        self._show_upload_status()
+        self._tick()
+
+    def _begin_upload(self) -> None:
+        if self._upload_task and self._upload_task.cancelled:
+            return
+        self._reading = True
+        self._upload_stage = "upload"
+        self._upload_message = "Загружаем документ…"
+        self._show_upload_status()
         self._tick()
 
     def _upload_failed(self) -> None:
+        if self._upload_stage in ("cancelling", "cancelled"):
+            return
+        self._upload_name = ""
         self._reading = False
+        self._upload_stage = "error"
+        self._upload_message = "Не удалось загрузить документ. Проверьте формат и размер файла."
+        self._show_upload_status()
         self._tick()
-        ui.notify("Не удалось загрузить документ. Проверьте формат и размер файла.", type="negative")
+        ui.notify(self._upload_message, type="negative")
+
+    def _cancel_upload(self) -> None:
+        task = self._upload_task
+        if not task or not task.cancel():
+            return
+        if self._upload_stage == "upload":
+            self._upload_stage = "cancelled"
+            self._upload_message = "Загрузка отменена."
+            self._reading = False
+            self._upload.reset()  # QUploader прерывает передачу и очищает очередь.
+        else:
+            self._upload_stage = "cancelling"
+            self._upload_message = "Останавливаем чтение документа…"
+        self._show_upload_status()
+        self._tick()
 
     def _render_chat(self, chat: list[dict]) -> None:
         self._chat.clear()
@@ -252,26 +312,43 @@ class _ChatView:
 
     async def _on_upload(self, event: UploadEventArguments) -> None:
         name = event.file.name
-        error = upload_error(name, event.file.size())
-        if error is not None:
-            ui.notify(error, type="negative")
-            self._upload.reset()
-            self._reading = False
-            self._tick()
+        task = self._upload_task
+        if task and task.cancelled:
             return
-        data = await event.file.read()
+        self._upload_name = name
         self._reading = True
+        self._upload_stage = "reading"
+        self._upload_message = "Читаем документ и готовим его к работе…"
+        self._show_upload_status()
         self._tick()
-        log_action(self._who, "Гарант-помощник: документ", self._rid, file=name, size=len(data))
         try:
+            error = upload_error(name, event.file.size())
+            if error is not None:
+                raise ValueError(error)
+            data = await event.file.read()
+            log_action(self._who, "Гарант-помощник: документ", self._rid, file=name, size=len(data))
             chars = await nicegui_run.io_bound(garant_chat.add_document, self._chat_id, name, data,
-                                               self._who.session)
+                                               self._who.session, task)
+            self._upload_stage = "ready"
+            self._upload_message = "Документ готов. Можно задавать вопросы."
             ui.notify(f"Документ «{name}» приложен: {chars:,} знаков".replace(",", " "), type="positive")
+        except garant_chat.DocumentCancelled:
+            self._upload_stage = "cancelled"
+            self._upload_message = "Загрузка отменена."
         except ValueError as failure:
-            ui.notify(str(failure), type="negative", multi_line=True)
+            self._upload_stage = "error"
+            self._upload_message = str(failure)
+            ui.notify(self._upload_message, type="negative", multi_line=True)
+        except Exception as failure:
+            log_event(self._rid, "garant_upload_failed", file=name, error=str(failure)[:300])
+            self._upload_stage = "error"
+            self._upload_message = "Не удалось загрузить документ. Попробуйте ещё раз."
+            ui.notify(self._upload_message, type="negative")
         finally:
             self._reading = False
             self._upload.reset()
+            self._show_upload_status()
+            self._tick()
 
     def _confirm_remove(self, document) -> None:
         if self._reading or self._sending or garant_chat.busy_state(self._chat_id) is not None:
@@ -297,7 +374,23 @@ class _ChatView:
             ui.notify(str(error), type="warning")
             return
         log_action(self._who, "Гарант-помощник: удалён документ", self._rid, number=number)
+        self._upload_name = ""
+        self._upload_stage = ""
+        self._upload_message = ""
+        self._show_upload_status()
         self._tick()
+
+    def _download_original(self, document) -> None:
+        current = next((d for d in garant_chat.chat_info(self._chat_id).documents if d.n == document.n), None)
+        if current is None:
+            ui.notify("Документ уже удалён.", type="warning")
+            return
+        folder = (garant_chat.run_dir(self._rid) / garant_chat.DOCS).resolve()
+        path = (folder / f"{current.n:02d}{Path(current.name).suffix.lower()}").resolve()
+        if path.parent != folder or not path.is_file():
+            ui.notify("Исходный документ не найден.", type="warning")
+            return
+        ui.download.file(path, Path(current.name).name)
 
     def _download(self, name: str) -> None:
         path = garant_chat.file_path(self._chat_id, name)

@@ -4218,6 +4218,19 @@ class GarantFile(_Base):
         return self
 
 
+class GarantDocumentEdit(_Base):
+    """Одна точечная правка Word, подготовленная по результату чтения инструмента."""
+
+    document_id: int = Field(ge=1, description="Номер приложенного Word из list_documents.")
+    version: int = Field(ge=0, description="Текущая версия из read_document; 0 — исходный файл.")
+    block_id: int = Field(ge=1, description="Номер абзаца или абзаца в таблице из read_document.")
+    expected_text: str = Field(description="Полный точный текст блока из read_document, без изменений.")
+    action: Literal["replace", "insert_after", "delete"] = Field(
+        description="replace — заменить фрагмент, insert_after — добавить новый абзац после блока, delete — удалить фрагмент.")
+    old_text: str = Field(default="", description="Точный непустой фрагмент блока для replace и delete; для insert_after пусто.")
+    new_text: str = Field(default="", description="Новый текст для replace или insert_after; для delete пусто.")
+
+
 class GarantTurn(_Base):
     """Ответ агента на одно сообщение пользователя."""
 
@@ -4234,6 +4247,12 @@ class GarantTurn(_Base):
                     "что в нём (редакция, пункт); страница интернета — адрес и что на ней; приложенный документ — "
                     "«документ пользователя, п. 2.8». Только то, что ты действительно прочитал. Пусто — в ответе "
                     "нет фактов (уточняющий вопрос).",
+    )
+    edits: list[GarantDocumentEdit] = Field(
+        default_factory=list,
+        description="Правки приложенного Word только по явной просьбе пользователя. Сначала прочитай нужные блоки "
+                    "через p10doc; укажи точный текст, идентификатор и версию. За один ответ правь один документ. "
+                    "При неясности или совпадениях уточни; если пользователь не просил править, оставь список пустым.",
     )
     files: list[GarantFile] = Field(
         default_factory=list,

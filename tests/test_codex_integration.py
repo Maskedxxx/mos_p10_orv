@@ -152,6 +152,8 @@ def test_garant_chat_switches_backend_without_losing_documents(chat,monkeypatch,
     info=garant_chat.chat_info(chat).model_copy(update={"documents":[doc]})
     (root/garant_chat.CHAT_INFO).write_text(info.model_dump_json())
     (root/"docs").mkdir();(root/"docs/01.md").write_text("ДОКУМЕНТ")
+    from docx import Document
+    word=Document();word.add_paragraph("ДОКУМЕНТ");word.save(str(root/"docs/01.docx"))
     (root/garant_chat.SESSION).write_text(CliSession(session_id=THREAD,started="2026-10-01",
                                            backend=other,token_reported=USAGE).model_dump_json())
     garant_chat.append_chat(chat,"пользователь","история")
@@ -159,7 +161,9 @@ def test_garant_chat_switches_backend_without_losing_documents(chat,monkeypatch,
     garant_chat.turn(chat,"вопрос")
     assert "resume_session_id" not in mock.call_args.kwargs
     assert "история" in mock.call_args.args[1]
-    assert "ДОКУМЕНТ" in mock.call_args.kwargs["shared_context"]
+    assert "акт.docx" in mock.call_args.kwargs["shared_context"]
+    assert "\n\nДОКУМЕНТ\n" not in mock.call_args.kwargs["shared_context"]
+    assert garant_chat.doc_edit.read(root, 1)["blocks"][0]["text"] == "ДОКУМЕНТ"
     assert garant_chat.chat_info(chat).documents==[doc]
     assert (root/"docs/01.md").read_text()=="ДОКУМЕНТ"
     assert list((root/"cli_sessions").glob("*.json"))
@@ -302,3 +306,20 @@ def test_codex_discovery_does_not_allow_other_servers_or_methods(codex, tmp_runs
                                       {"type": "turn.completed", "usage": USAGE}]}])
     out = invoke(mcp_tools=tools, max_attempts=1)
     assert not out.ok and "unexpected_tool" in out.error
+
+def test_word_reader_is_bound_to_current_chat(codex, chat, tmp_runs_dir, monkeypatch):
+    run_id = garant_chat.chat_run_id(chat)
+    cfg = Path(garant_chat.document_mcp_config(chat, False))
+    calls = prepared(monkeypatch, [{}])
+    from test_codex_runner import Probe
+    result = runner.call('проверь', 'текст', Probe, run_id=run_id, trace_name='probe.raw.json',
+                         allowed_tools=[], mcp_tools=garant_chat.DOC_TOOLS, mcp_config=str(cfg))
+    assert result.ok
+    opts = options(calls[0][0])
+    assert opts['mcp_servers.p10doc.enabled_tools'] == ['list_documents', 'read_document']
+    assert opts['mcp_servers.p10doc.env.P10_CHAT_DIR'] == str(trace.run_dir(run_id).resolve())
+    data = json.loads(cfg.read_text()); data['mcpServers']['p10doc']['env']['P10_CHAT_DIR'] = '/tmp'
+    cfg.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='только текущую беседу'):
+        runner.call('проверь', 'текст', Probe, run_id=run_id, trace_name='probe.raw.json',
+                    allowed_tools=[], mcp_tools=garant_chat.DOC_TOOLS, mcp_config=str(cfg))
