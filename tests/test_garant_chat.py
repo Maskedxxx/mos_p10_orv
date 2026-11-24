@@ -11,7 +11,7 @@ import shutil
 import pytest
 from pydantic import ValidationError
 
-from app import garant_chat
+from app import garant_chat, config
 from app.config import GARANT_ALL_TOOLS
 from app.contracts import GarantFile, GarantTable, GarantTurn
 from app.runner import CallResult
@@ -19,7 +19,8 @@ from app.runner import CallResult
 
 def _ok(value: GarantTurn, session_id: str = "sess-A", cost: float = 0.1) -> CallResult:
     return CallResult(value=value, ok=True, attempts=1, cost_usd=cost, session_id=session_id, error=None,
-                      permission_denials=[], duration_s=1.0, session_cost_usd=cost)
+                      permission_denials=[], duration_s=1.0, session_cost_usd=cost, backend=config.LLM_BACKEND,
+                      session_token_usage={"input_tokens": 100, "output_tokens": 10})
 
 
 def _fail(error: str) -> CallResult:
@@ -63,7 +64,7 @@ def test_turn_new_session_saves_reply_and_session(chat, monkeypatch):
     assert result.ok and result.reply == "Акт действует."
     call = calls[0]
     assert call["trace_name"] == "turns/0001.raw.json" and "resume_session_id" not in call
-    assert call["mcp_tools"] is None                                   # Гарант недоступен — без MCP
+    assert call["mcp_tools"] == garant_chat.DOC_TOOLS                   # Word доступен без Гаранта
     assert "Гарант сейчас недоступен" in call["document"] and "Действует ли акт?" in call["document"]
     roles = [m.role for m in garant_chat.read_chat(chat)]
     assert roles == ["пользователь", "ассистент"]
@@ -78,7 +79,7 @@ def test_turn_with_garant_gives_all_garant_tools(chat, monkeypatch):
     monkeypatch.setattr(garant_chat, "garant_available", lambda: True)
     calls = _fake_calls(monkeypatch, _ok(GarantTurn(reply="ок")))
     garant_chat.turn(chat, "найди акт")
-    assert calls[0]["mcp_tools"] == list(GARANT_ALL_TOOLS)
+    assert calls[0]["mcp_tools"] == list(GARANT_ALL_TOOLS) + garant_chat.DOC_TOOLS
     assert "СЛУЖЕБНО" not in calls[0]["document"]
 
 
@@ -129,7 +130,9 @@ def test_document_resets_session_and_goes_to_context(chat, monkeypatch):
     assert chars == len("ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1")
     assert not (root / garant_chat.SESSION).exists()                  # следующий ход — новая сессия
     assert not (root / "01_document.md").exists()
-    assert "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1" in garant_chat.shared_context(chat)
+    assert "Постановление 166-ПП.docx" in garant_chat.shared_context(chat)
+    assert "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1" not in garant_chat.shared_context(chat)
+    assert (root / "docs/01.md").read_text() == "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1"
     assert garant_chat.read_chat(chat)[-1].mark == "документ"
     assert garant_chat.chat_info(chat).title == "привет"           # название уже было — не меняется
 
@@ -208,7 +211,7 @@ def test_delete_failure_restores_selected_and_leaves_other(chat, monkeypatch):
     assert [d.n for d in garant_chat.chat_info(chat).documents] == [1, 2]
     assert (root / "docs/01.docx").read_bytes() == b"first"
     assert (root / "docs/02.docx").read_bytes() == b"second"
-    assert "first" in garant_chat.shared_context(chat) and "second" in garant_chat.shared_context(chat)
+    assert "первый.docx" in garant_chat.shared_context(chat) and "второй.docx" in garant_chat.shared_context(chat)
 
 
 def test_file_contract_requires_matching_content():
@@ -292,3 +295,36 @@ def test_upload_error_messages():
     assert "не подходит" in upload_error("акт.txt", 10)
     assert "пустой" in upload_error("акт.pdf", 0)
     assert "больше 20 МБ" in upload_error("акт.pdf", 21 * 1024 * 1024)
+
+def test_word_edits_apply_and_report_actual_result(chat, monkeypatch):
+    from io import BytesIO
+    from docx import Document
+    from app.contracts import GarantDocumentEdit
+    document = Document(); document.add_paragraph('Срок 30 дней'); document.add_paragraph('Другая норма')
+    buf=BytesIO(); document.save(buf)
+    monkeypatch.setattr(garant_chat, 'convert_to_markdown', lambda path, rid: 'Срок 30 дней')
+    garant_chat.add_document(chat, 'тест.docx', buf.getvalue())
+    spec = GarantDocumentEdit(document_id=1,version=0,block_id=1,expected_text='Срок 30 дней',
+                              action='replace',old_text='30',new_text='15')
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply='Правка подготовлена',edits=[spec])))
+    result = garant_chat.turn(chat, 'Измени срок')
+    assert 'Было: 30' in result.reply and 'Стало: 15' in result.reply and len(result.files) == 1
+    changed = Document(str(garant_chat.file_path(chat,result.files[0]['name'])))
+    assert [p.text for p in changed.paragraphs] == ['Срок 15 дней','Другая норма']
+    assert garant_chat.chat_info(chat).documents[0].name == 'тест.docx'
+
+
+def test_invalid_word_edit_reports_failure_without_saving_version(chat, monkeypatch):
+    from io import BytesIO
+    from docx import Document
+    from app.contracts import GarantDocumentEdit
+    document=Document(); document.add_paragraph('Срок 30 дней'); buf=BytesIO(); document.save(buf)
+    monkeypatch.setattr(garant_chat, 'convert_to_markdown', lambda path, rid: 'Срок 30 дней')
+    garant_chat.add_document(chat, 'тест.docx', buf.getvalue())
+    spec=GarantDocumentEdit(document_id=1,version=0,block_id=1,expected_text='Срок 30 дней',
+                            action='replace',old_text='40',new_text='15')
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply='Срок изменён',edits=[spec])))
+    result=garant_chat.turn(chat,'Измени срок')
+    assert 'Не удалось изменить документ' in result.reply and not result.files
+    root=garant_chat.run_dir(garant_chat.chat_run_id(chat))
+    assert garant_chat.doc_edit.current(root,1)[2] == 0

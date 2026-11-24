@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import re
+from pathlib import Path
 from collections.abc import Callable
 
 from fastapi import Request
@@ -192,6 +193,9 @@ class _ChatView:
                 for document in docs:
                     with ui.row().classes("w-full items-center gap-2"):
                         ui.label(f"Документ «{document.name}» — готов").classes("text-sm text-gray-700")
+                        download = ui.button("Скачать исходный", icon="download",
+                                             on_click=lambda d=document: self._download_original(d)).props("flat dense")
+                        download.set_enabled(free)
                         button = ui.button("Удалить", icon="delete_outline",
                                            on_click=lambda d=document: self._confirm_remove(d)).props("flat dense")
                         button.set_enabled(free)
@@ -375,6 +379,18 @@ class _ChatView:
         self._upload_message = ""
         self._show_upload_status()
         self._tick()
+
+    def _download_original(self, document) -> None:
+        current = next((d for d in garant_chat.chat_info(self._chat_id).documents if d.n == document.n), None)
+        if current is None:
+            ui.notify("Документ уже удалён.", type="warning")
+            return
+        folder = (garant_chat.run_dir(self._rid) / garant_chat.DOCS).resolve()
+        path = (folder / f"{current.n:02d}{Path(current.name).suffix.lower()}").resolve()
+        if path.parent != folder or not path.is_file():
+            ui.notify("Исходный документ не найден.", type="warning")
+            return
+        ui.download.file(path, Path(current.name).name)
 
     def _download(self, name: str) -> None:
         path = garant_chat.file_path(self._chat_id, name)
