@@ -527,7 +527,7 @@ def _layout(who: Who) -> None:
             ui.link(text, target).classes(f"text-sm no-underline py-1 {color}")
 
         ui.label("Анализ ОРВ").classes("text-xs uppercase tracking-wide text-gray-500 font-medium")
-        menu_link("Новый прогон", "/")
+        menu_link("Анализ по 12 индикаторам", "/")
         menu_link("История", "/history")
         ui.separator().classes("my-3")
         ui.label("Гарант-помощник").classes("text-xs uppercase tracking-wide text-gray-500 font-medium")
