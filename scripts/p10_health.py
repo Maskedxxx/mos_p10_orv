@@ -53,7 +53,7 @@ def garant_api() -> str | None:
 def garant_web() -> str | None:
     # Знакомый номер документа из проверок инструмента. Читаем первую часть без выгрузки.
     result = subprocess.run(
-        ["docker", "exec", "-i", config.GARANT_BROWSER_CONTAINER, "timeout", "40s",
+        ["docker", "exec", "-i", os.environ.get("P10_GARANT_BROWSER_CONTAINER", "p10-garant-browser"), "timeout", "40s",
          "node", "/app/p10/garant_web.cjs"],
         input=json.dumps({"action": "page", "topic": "409114710", "page": 1}) + "\n",
         text=True, capture_output=True, timeout=45, check=False,
