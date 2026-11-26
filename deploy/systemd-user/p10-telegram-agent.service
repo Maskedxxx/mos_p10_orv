@@ -1,0 +1,16 @@
+[Unit]
+Description=P-10: личный Telegram-вход владельца
+
+[Service]
+WorkingDirectory=%h/projects/p10-orv
+ExecStart=%h/projects/p10-orv/.venv/bin/python -m scripts.p10_telegram
+EnvironmentFile=%h/.config/p10-orv/telegram.env
+EnvironmentFile=%h/.config/p10-orv/telegram-owner.env
+Environment=P10_LLM_BACKEND=codex
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target
