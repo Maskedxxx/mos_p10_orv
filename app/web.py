@@ -432,6 +432,17 @@ def _download(who: Who, run_id: str, path: Path, act: str, version: int | None) 
     """Скачивание Excel — с записью в журнал действий."""
     name = download_filename(act, version)
     log_action(who, "скачивание Excel", run_id, version=version or 0, file=name)
+    current = versions.load_state(run_id)
+    if version is None or (current is not None and version == current.current):
+        from app.cost_review import excel_with_costs
+        try:
+            content = excel_with_costs(run_id, path)
+        except (ValueError, OSError) as error:
+            ui.notify(str(error), type="negative")
+            return
+        if content is not None:
+            ui.download.content(content, name)
+            return
     ui.download.file(path, name)
 
 
@@ -769,6 +780,9 @@ class _RunView:
         self._requires_edit_lock = reason is None
         self._draw_result(progress)
         with self._result:
+            if progress.status == "готов":
+                from app.cost_page import render as render_costs
+                render_costs(self._run_id)
             if reason is None:
                 _DialogView(self._run_id, on_version=self._refresh_result, who=self._who)
             elif progress.status == "готов":

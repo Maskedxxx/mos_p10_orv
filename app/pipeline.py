@@ -81,6 +81,7 @@ from app.formatting import format_cost
 from app.logger import get_run_logger
 from app.config import PASSPORT_TIMEOUT_S
 from app.nodes.convert import convert_to_markdown
+from app.nodes.costs import propose as propose_costs
 from app.nodes.excel import build_excel
 from app.nodes.hypotheses import (
     run_hypotheses_no_data,
@@ -107,6 +108,7 @@ _NODES: list[tuple[str, str]] = [
     ("hypotheses", "Гипотезы: нарушения и недостаток данных"),
     ("merge", "Создание карты гипотез"),
     ("request", "Подготовка запроса данных"),
+    ("costs", "Предложения расчётов издержек"),
     ("excel", "Итоговый Excel"),
 ]
 
@@ -122,6 +124,7 @@ NODE_GRAPH: dict[str, tuple[list[str], list[str]]] = {
     "hypotheses": ([BUCKETS_FILE, DOCUMENT_FILE, PASSPORT_FILE], [f"{HYPOTHESES_DIR}/"]),
     "merge": ([f"{HYPOTHESES_DIR}/", DOCUMENT_FILE], [MAP_FILE]),
     "request": ([MAP_FILE, DOCUMENT_FILE, PASSPORT_FILE, META_FILE], [REQUEST_FILE]),
+    "costs": ([MAP_FILE, PASSPORT_FILE, REQUEST_FILE, META_FILE], ["09_costs_proposals.json"]),
     "excel": ([MAP_FILE, REQUEST_FILE, BUCKETS_FILE, PASSPORT_FILE, META_FILE],
               [EXCEL_FILE]),
 }
@@ -563,6 +566,16 @@ def run_pipeline(
             )
     except Exception:
         pass
+
+    # Предложения расчётов не мешают получить основной результат при сбое модели.
+    try:
+        with _node(progress, "costs"):
+            costs = propose_costs(passport, hypothesis_map, request, settings.act_types, run_id,
+                                  timeout_s=timeout_s)
+            if costs is None:
+                raise RuntimeError("не удалось подготовить предложения расчётов")
+    except Exception:
+        logger.exception("расчёты издержек: не удалось подготовить предложения")
 
     # [7] итоговый Excel — единственный узел, чьё падение помечает сбоем весь
     # прогон; промежуточные артефакты при этом остаются на диске

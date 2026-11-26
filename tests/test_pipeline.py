@@ -332,6 +332,7 @@ def fakes(tmp_runs_dir, monkeypatch) -> Fakes:
     monkeypatch.setattr(pipeline, "run_hypotheses_no_data", f.hypotheses_no_data)
     monkeypatch.setattr(pipeline, "merge_map", f.merge)
     monkeypatch.setattr(pipeline, "build_request", f.request)
+    monkeypatch.setattr(pipeline, "propose_costs", lambda *args, **kwargs: object())
     monkeypatch.setattr(pipeline, "build_excel", f.excel)
     return f
 
@@ -485,7 +486,7 @@ def test_progress_has_all_nodes_ready_at_the_end(fakes, act_file):
     progress = _read_progress(fakes.run_id)
     assert progress.status == "готов"
     assert progress.finished_at is not None
-    assert [node.status for node in progress.nodes] == ["готов"] * 8
+    assert [node.status for node in progress.nodes] == ["готов"] * 9
     assert all(node.duration_s is not None for node in progress.nodes)
 
 
@@ -704,7 +705,7 @@ def test_events_journal_records_node_graph(fakes, act_file):
     более раннего узла (или загруженный акт и настройки прогона), так что граф читается из журнала целиком."""
     run_pipeline(act_file, fakes.run_id)
     ev = read_events(fakes.run_id)
-    order = ["convert", "passport", "verdicts", "sort", "hypotheses", "merge", "request", "excel"]
+    order = ["convert", "passport", "verdicts", "sort", "hypotheses", "merge", "request", "costs", "excel"]
     started = [e for e in ev if e["event"] == "node_started"]
     finished = {e["node"]: e for e in ev if e["event"] == "node_finished"}
     assert [e["node"] for e in started] == order and list(finished) == order
