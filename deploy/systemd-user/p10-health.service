@@ -1,0 +1,13 @@
+[Unit]
+Description=P-10: проверка сервиса и уведомления в Telegram
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/p10-orv
+ExecStart=%h/projects/p10-orv/.venv/bin/python -m scripts.p10_health
+Environment=PYTHONUNBUFFERED=1
+Environment=P10_LLM_BACKEND=codex
+Environment=P10_WEB_PORT=8030
+EnvironmentFile=%h/.config/p10-orv/telegram.env
+TimeoutStartSec=100
+UMask=0077

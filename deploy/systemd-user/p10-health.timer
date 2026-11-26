@@ -1,0 +1,9 @@
+[Unit]
+Description=P-10: мониторинг раз в минуту и сводка в 09:00 МСК
+
+[Timer]
+OnCalendar=*-*-* *:*:00 Europe/Moscow
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
