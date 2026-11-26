@@ -1,0 +1,9 @@
+[Unit]
+Description=P-10: повторить отправку замечаний в Telegram
+
+[Timer]
+OnCalendar=*-*-* *:*:00 Europe/Moscow
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

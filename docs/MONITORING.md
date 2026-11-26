@@ -28,3 +28,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now p10-health.timer
 journalctl --user -u p10-health.service -n 30 --no-pager
 ```
+
+## Новые замечания
+
+Кнопка «Сообщить о проблеме» сохраняет замечание в журнал обратной связи. Отдельный сервис отправляет сообщение с номером, разделом, текстом и ссылкой на страницу обратной связи. Запись в журнал запускает отправку сразу. Таймер раз в минуту повторяет отправку, если Telegram недоступен.
+
+Перед первым запуском выполните `.venv/bin/python -m scripts.p10_feedback --init` из продовой копии. Это запомнит номер последнего существующего замечания. После установки `p10-feedback.service`, `p10-feedback.path` и `p10-feedback.timer` включите наблюдение за файлом и таймер:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now p10-feedback.path p10-feedback.timer
+journalctl --user -u p10-feedback.service -n 30 --no-pager
+```
+
+Состояние доставки хранится в `var/feedback/telegram.json`. Если Telegram принял сообщение, но ответ потерялся по сети, при повторной отправке возможен дубль. Номер в сообщении совпадает с номером в сервисе.

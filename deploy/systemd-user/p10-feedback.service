@@ -1,0 +1,9 @@
+[Unit]
+Description=P-10: отправить новые замечания в Telegram
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/p10-orv
+ExecStart=%h/projects/p10-orv/.venv/bin/python -m scripts.p10_feedback
+EnvironmentFile=%h/.config/p10-orv/telegram.env
+UMask=0077

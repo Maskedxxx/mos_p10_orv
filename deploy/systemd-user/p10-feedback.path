@@ -1,0 +1,8 @@
+[Unit]
+Description=P-10: следить за новыми замечаниями
+
+[Path]
+PathChanged=%h/projects/p10-orv/var/feedback/problems.jsonl
+
+[Install]
+WantedBy=default.target
