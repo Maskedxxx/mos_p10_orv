@@ -7,6 +7,7 @@ import re
 from nicegui import ui
 
 from app import cost_review, sessions, trace
+from app.emiss_picker import picker
 from app.contracts import RunMeta
 from app.cost_calculator import calculate, for_act_types
 
@@ -90,6 +91,7 @@ def render(run_id: str) -> None:
 
                         fields = calculate(item["template"], item["values"], item.get("extra_goods"))["fields"]
                         controls = {}
+                        salaries = {}
                         basis = None
                         if item["template"] in ("3. Предоставление документов", "4. Бумаж. документооборот"):
                             basis = ui.select(["заявки", "субъекты регулирования"], value=item.get("basis"),
@@ -113,7 +115,9 @@ def render(run_id: str) -> None:
                                     value=item["values"].get(field["cell"]),
                                 ).props("outlined dense").classes("w-full")
                                 source = item.get("sources", {}).get(field["cell"])
-                                if source and source != "Введено экспертом":
+                                if "fedstat.ru/indicator/57824" in field["note"]:
+                                    salaries[field["cell"]] = picker(controls[field["cell"]], source)
+                                elif source and source != "Введено экспертом":
                                     ui.label(f"Источник: {source}").classes("text-sm text-gray-600")
                         if item["template"] == "5. Доработка документов":
                             ui.label("Если количество отказов известно напрямую").classes("text-sm font-medium")
@@ -126,6 +130,7 @@ def render(run_id: str) -> None:
                             "1. КНД": ("C16", "C17", "C18"),
                             "6. Упразднение госуслуги": ("C15", "C16", "C14"),
                         }.get(item["template"], (TOTAL_CELLS[item["template"]],))
+                        result_labels = {}
                         for key in result_cells:
                             field = next(f for f in fields if f["cell"] == key)
                             value = ("Заполните исходные данные" if field["value"] is None else
@@ -134,7 +139,7 @@ def render(run_id: str) -> None:
                             title = re.sub(r"\s*\([^()]*стр\.[^()]*\)\s*$", "", title).strip()
                             if key == TOTAL_CELLS[item["template"]]:
                                 title = "Итоговые издержки"
-                            ui.label(title + ": " + value).classes("text-base font-medium")
+                            result_labels[key] = (title, ui.label(title + ": " + value).classes("text-base font-medium"))
                         with ui.expansion("Параметры расчёта").classes("w-full"):
                             for field in fields:
                                 if field["kind"] == "fixed":
@@ -151,8 +156,28 @@ def render(run_id: str) -> None:
                                 count = ui.number("Количество в год, ед.", value=good.get("quantity")).classes("w-full")
                                 goods_controls.append((label, price, count))
 
+                        def preview(controls=controls, goods_controls=goods_controls, labels=result_labels,
+                                    template=item["template"]):
+                            values = {key: control.value for key, control in controls.items()}
+                            goods = [{"price": price.value, "quantity": count.value} for _, price, count in goods_controls]
+                            try:
+                                amounts = {f["cell"]: f["value"] for f in calculate(template, values, goods)["fields"]}
+                            except ValueError:
+                                amounts = {}
+                            for key, (title, label) in labels.items():
+                                amount = amounts.get(key)
+                                formatted = "Заполните исходные данные" if amount is None else (
+                                    f'{Decimal(str(amount)).quantize(Decimal("1"), rounding=ROUND_HALF_UP):,} ₽'.replace(",", " "))
+                                label.set_text(f"{title}: {formatted}")
+
+                        for control in controls.values():
+                            control.on_value_change(lambda fn=preview: fn())
+                        for _, price, count in goods_controls:
+                            for control in (price, count):
+                                control.on_value_change(lambda fn=preview: fn())
+
                         def update(confirm: bool, index=index, controls=controls, basis=basis,
-                                   goods_controls=goods_controls):
+                                   goods_controls=goods_controls, salaries=salaries):
                             if sessions.is_closed(run_id):
                                 ui.notify("Сессия завершена. Расчёты доступны только для просмотра.", type="warning")
                                 return
@@ -175,6 +200,11 @@ def render(run_id: str) -> None:
                                 for key, value in updated.items():
                                     if previous.get(key) != value:
                                         sources[key] = "Введено экспертом"
+                                for key, entry in salaries.items():
+                                    if key not in updated:
+                                        sources.pop(key, None)
+                                    elif entry["source"]:
+                                        sources[key] = entry["source"]
                                 current.update(values=updated, sources=sources, confirmed=confirm,
                                                basis=basis.value if basis is not None else None,
                                                extra_goods=goods)
