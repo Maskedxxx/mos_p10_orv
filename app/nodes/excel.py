@@ -67,6 +67,7 @@ from app.contracts import (
 )
 from app.logger import get_run_logger
 from app.nodes.common import compute_years
+from app.excel_format import minimum_font
 from app.trace import EXCEL_FILE, VERDICTS_DIR, run_dir
 
 # --- единые стили оформления (перенесены из build_excel.py фазы 2 как есть) ---
@@ -1195,6 +1196,7 @@ def build_excel(
 
     out_path = run_dir(run_id) / EXCEL_FILE
     out_path.parent.mkdir(parents=True, exist_ok=True)  # папка прогона может ещё не существовать
+    minimum_font(wb)
     wb.save(out_path)
 
     logger.info(

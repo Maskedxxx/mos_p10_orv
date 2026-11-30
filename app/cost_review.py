@@ -12,6 +12,7 @@ from openpyxl.formula.translate import Translator
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from app.cost_calculator import calculate, for_act_types, get_template
+from app.excel_format import minimum_font
 from app.trace import run_dir, save_json
 
 _LOCK = threading.RLock()
@@ -166,5 +167,6 @@ def excel_with_costs(run_id: str, path: Path) -> bytes | None:
     book.calculation.fullCalcOnLoad = True
     book.calculation.calcMode = "auto"
     output = BytesIO()
+    minimum_font(book)
     book.save(output)
     return output.getvalue()

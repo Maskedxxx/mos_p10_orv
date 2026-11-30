@@ -443,7 +443,12 @@ def _download(who: Who, run_id: str, path: Path, act: str, version: int | None) 
         if content is not None:
             ui.download.content(content, name)
             return
-    ui.download.file(path, name)
+    from app.excel_format import formatted_download
+    content = formatted_download(path)
+    if content is None:
+        ui.download.file(path, name)
+    else:
+        ui.download.content(content, name)
 
 
 def _logout(who: Who) -> None:
