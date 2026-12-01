@@ -109,3 +109,4 @@ def register() -> None:
     # (классы text-ink, color="ink")
     app.colors(primary=RED, negative=RED, ink=INK)
     ui.add_head_html(head_html(), shared=True)
+    ui.add_css(Path(__file__).with_name("interface.css").read_text(encoding="utf-8"), shared=True)

@@ -72,7 +72,7 @@ def register(layout: Callable[[Who], None], who_of: Callable[[Request], Who]) ->
         with ui.column().classes("w-full items-center p-8"):
             with ui.card().classes("w-full max-w-3xl p-6 gap-4"):
                 ui.label("Гарант-помощник").classes("text-xl font-bold")
-                ui.label("Приложите документ и спрашивайте: действует ли акт, какие у него редакции, на какие "
+                ui.label("Приложите документ или задайте вопрос по правовой базе."
                          "акты он ссылается, есть ли судебная практика. Помощник ищет в Гаранте и в интернете, "
                          "отвечает со ссылками и по просьбе делает файл — справку, таблицу.").classes(
                     "text-sm text-gray-700")
@@ -81,11 +81,11 @@ def register(layout: Callable[[Who], None], who_of: Callable[[Request], Who]) ->
                 if not chats:
                     ui.label("Бесед пока нет.").classes("text-sm text-gray-500")
                 for chat in chats:
-                    with ui.row().classes("w-full items-baseline justify-between gap-4 border-t pt-2"):
-                        ui.link(chat["title"], f"/garant/{chat['chat_id']}").classes("text-primary")
+                    with ui.column().classes("p10-listrow"):
+                        ui.link(chat["title"] if chat["title"] != "Без названия" else "Беседа от " + chat["created_at"][:10], f"/garant/{chat['chat_id']}").classes("text-primary")
                         when = (chat["created_at"] or "")[:16].replace("T", " ")
                         meta = f"{when} · сообщений {chat['messages']} · документов {chat['documents']}"
-                        ui.label(meta).classes("text-xs text-gray-500 whitespace-nowrap")
+                        ui.label(meta).classes("p10-meta")
 
     @ui.page("/garant/{chat_id}")
     def page_chat(chat_id: str, request: Request) -> None:
@@ -152,7 +152,7 @@ class _ChatView:
                 with ui.row().classes("w-full items-end flex-nowrap gap-2"):
                     self._input = ui.textarea(placeholder="Сообщение помощнику (Ctrl+Enter — отправить)").props(
                         "autogrow outlined").classes("flex-grow")
-                    self._send = ui.button(icon="send", on_click=self._on_send).props("unelevated")
+                    self._send = ui.button(icon="send", on_click=self._on_send).props('unelevated aria-label="Отправить сообщение"')
         self._input.on("keydown.ctrl.enter", self._on_send)
         ui.timer(GARANT_POLL_S, self._tick)
         ui.timer(GARANT_LIMITS_CACHE_S, self._refresh_limits)

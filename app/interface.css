@@ -1,0 +1,37 @@
+body {background:#f6f6f5}
+.nicegui-content {width:100%;padding:0;gap:0}
+.q-header .p10-brand {width:min(36vw,385px);height:auto;max-height:44px}
+.q-header {box-shadow:none}
+.q-drawer {border-right:1px solid #dededc;background:#fafaf9!important}
+.q-drawer a {display:block;width:100%;padding:9px 12px;border-radius:8px;font-size:15px}
+.q-drawer a[aria-current=page] {background:#f8e9eb;color:#991525}
+.q-card {box-shadow:none;border:1px solid #dededc;border-radius:14px;min-width:0}
+.q-dialog .q-card {box-shadow:0 12px 50px #18181526}
+.q-btn {border-radius:8px;font-weight:500;min-height:38px}
+.q-field--outlined .q-field__control {border-radius:8px}
+.q-btn:focus-visible,a:focus-visible {outline:3px solid #982333;outline-offset:3px}
+.q-page .text-xl,.q-page .text-3xl {line-height:1.2;font-size:clamp(22px,2.1vw,30px);letter-spacing:-.02em}
+.q-page .text-sm {font-size:15px;line-height:1.48}
+.q-page .text-xs {font-size:13px;line-height:1.45}
+.p10-section {width:100%;padding:clamp(16px,3vw,40px);max-width:980px;margin:auto}
+.p10-stack {width:100%;display:flex;flex-direction:column;gap:0}
+.p10-listrow {width:100%;border-top:1px solid #e3e3e1;padding:15px 0;gap:4px;overflow-wrap:anywhere}
+.p10-listrow a {color:#292929;text-decoration:none;font-weight:500}
+.p10-listrow a:hover {color:#b91827;text-decoration:underline}
+.p10-meta {font-size:14px;line-height:1.4;color:#545452}
+.p10-title {font-size:clamp(22px,2.4vw,32px);line-height:1.2;font-weight:700;overflow-wrap:anywhere}
+.p10-entry {border-radius:10px;border:1px solid #d6d6d3;background:#fafaf9;padding:16px;width:100%}
+.p10-top-actions {display:flex;align-items:center;gap:6px}
+.p10-small-actions {display:none!important}
+.p10-upload {box-shadow:none!important;border:1px dashed #aaa;border-radius:8px}
+.q-scrollarea.border {border-color:#d8d8d6;border-radius:10px}
+.q-message-text-content {line-height:1.48;overflow-wrap:anywhere}
+@media(max-width:900px){
+ .p10-top-actions {display:none!important}.p10-small-actions {display:flex!important}
+ .q-header .p10-brand {width:min(70vw,340px);max-height:42px}
+ .q-header {padding:8px 12px!important}.q-header .gap-8 {gap:12px}
+ .q-page .p-8,.q-page .p-6 {padding:16px}
+ .q-page .gap-10 {gap:14px}
+}
+@media(max-width:520px){.q-page .p-5 {padding:14px}.q-page .max-w-3xl,.q-page .max-w-4xl {min-width:0}
+ .q-page .p-8 {padding:12px}.q-expansion-item__content {min-width:0}.q-page .text-xs{font-size:14px}}

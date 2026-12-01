@@ -478,7 +478,7 @@ def _layout(who: Who) -> None:
     ui.add_head_html("""
     <style>
       #p10-navigation-progress { position: fixed; top: 0; left: 0; width: 100%; padding: 8px;
-        color: white; text-align: center; background: #1f4e78; z-index: 99999; }
+        color: white; text-align: center; background: #B91827; z-index: 99999; }
     </style>
     <script>
       if (!window.p10NavigationProgress) {
@@ -513,23 +513,23 @@ def _layout(who: Who) -> None:
     # Шапка по «типовой странице» брендбука (27.10): слева эмблемы Комплекса и ДЭПиР, справа название
     with ui.header().classes("items-center justify-between px-6 py-3"):
         with ui.row().classes("items-center gap-8 flex-nowrap"):
-            ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat dense round")
+            ui.button(icon="menu", on_click=lambda: drawer.toggle()).props('flat dense round aria-label="Меню"')
             emblems = brand.url("header.svg")
             if emblems is not None:
-                ui.element("img").props(f'src="{emblems}" alt="{brand.EMBLEMS_ALT}"').classes("h-11")
-        with ui.row().classes("items-center gap-2 flex-nowrap"):
+                ui.element("img").props(f'src="{emblems}" alt="{brand.EMBLEMS_ALT}"').classes("p10-brand")
+        with ui.row().classes("p10-top-actions"):
             ui.label("Платформа ОРВ · модуль П-10").classes("text-lg font-bold mr-4")
             # 23.10: замечание о проблеме — с любой страницы, адрес страницы запоминается сам
             ui.button("Сообщить о проблеме", icon="report_problem",
                       on_click=lambda: _report_problem(who, path)).props("flat dense")
             ui.button("Выйти", on_click=lambda: _logout(who)).props("flat dense")
-    with ui.left_drawer(value=True).classes("bg-gray-50 px-4 py-6 gap-1") as drawer:
+    with ui.left_drawer(value=None).props("show-if-above :breakpoint=900 :width=248").classes("bg-gray-50 px-4 py-6 gap-1") as drawer:
         # Разделы платформы: у каждого свои страницы; текущий раздел — красным (27.10)
         current = menu_section(path)
 
         def menu_link(text: str, target: str) -> None:
             color = "text-primary font-medium" if target == current else "text-gray-900"
-            ui.link(text, target).classes(f"text-sm no-underline py-1 {color}")
+            ui.link(text, target).props('aria-current="page"' if target == current else "").classes(f"text-sm no-underline py-1 {color}")
 
         ui.label("Анализ ОРВ").classes("text-xs uppercase tracking-wide text-gray-500 font-medium")
         menu_link("Анализ по 12 индикаторам", "/")
@@ -539,6 +539,9 @@ def _layout(who: Who) -> None:
         menu_link("Беседы", "/garant")
         ui.separator().classes("my-3")
         menu_link("Обратная связь", "/feedback")
+        with ui.column().classes("p10-small-actions items-start gap-1 mt-4"):
+            ui.button("Сообщить о проблеме", on_click=lambda: _report_problem(who, path)).props("flat")
+            ui.button("Выйти", on_click=lambda: _logout(who)).props("flat")
 
 
 def _report_problem(who: Who, path: str) -> None:
@@ -775,25 +778,33 @@ class _RunView:
         """
         # 27.10 (удобство): прогон готов — шаги сворачиваются в «Как шёл прогон», итог и «Скачать Excel» видны без
         # прокрутки; при сбое шаги остаются открытыми — по ним видно, где прогон встал (код-ревью 27.10)
-        if progress.status == "готов":
-            with self._head_card:
-                steps = ui.expansion("Как шёл прогон", icon="timeline").classes("w-full")
-            self._graph.move(steps)
         with self._result:
             self._card_box = ui.column().classes("w-full")
+            if progress.status == "готов":
+                steps = ui.expansion("Как шёл прогон", icon="timeline").classes("p10-entry")
+                self._graph.move(steps)
+                self._head_card.set_visibility(False)
         reason = dialog_unavailable(self._run_id, progress)
         self._requires_edit_lock = reason is None
         self._draw_result(progress)
         with self._result:
             if progress.status == "готов":
                 from app.cost_page import render as render_costs
-                render_costs(self._run_id)
+                render_costs(self._run_id, self._download_latest)
             if reason is None:
                 _DialogView(self._run_id, on_version=self._refresh_result, who=self._who)
             elif progress.status == "готов":
                 ui.label(reason).classes("text-sm text-gray-600")
         self._update_close_access()
         ui.timer(DIALOG_POLL_S, self._update_close_access)
+
+    def _download_latest(self):
+        progress = read_progress(self._run_id)
+        path = excel_file(self._run_id, progress)
+        if path:
+            state = versions.load_state(self._run_id)
+            _download(self._who, self._run_id, path, read_act_filename(self._run_id, progress),
+                      state.current if state else None)
 
     def _refresh_result(self) -> None:
         """Новая версия файла: сводка и кнопка скачивания — по текущей версии."""
@@ -813,6 +824,8 @@ class _RunView:
         self._close_button = None
         self._card_box.clear()
         with self._card_box, ui.card().classes("w-full p-0"):
+            if is_ok:
+                ui.label(act).classes("p10-title px-5 pt-5")
             with ui.row().classes("w-full items-center flex-nowrap gap-3 p-5"):
                 if is_ok:
                     ui.icon("check_circle", color="positive").classes("text-2xl")
@@ -957,8 +970,8 @@ class _DialogView:
             ui.separator()
             with ui.column().classes("w-full p-5 gap-3"):
                 ui.label(
-                    "Задайте вопрос о результате или попросите изменить его. Помощник покажет план; "
-                    "после применения появится новая версия Excel. К предыдущей версии можно вернуться."
+                    "Обсудите выводы или предложите правку."
+                    ""
                 ).classes("text-sm text-gray-700")
                 # Строка состояния — всегда одна: что происходит и что делать
                 with ui.row().classes(self._STATE_ROW) as self._state_row:
@@ -1335,12 +1348,12 @@ def page_login(request: Request) -> Response | None:
     # Вход по обложке ДЭПиР из брендбука (стр. 70, 27.10): сверху полоса узора с эмблемами, ниже название и форма
     band = brand.url("login_band.svg")
     with ui.column().classes("w-full items-center p-8"):
-        with ui.card().classes("w-full max-w-3xl p-0 gap-0 overflow-hidden"):
+        with ui.card().classes("w-full max-w-lg p-0 gap-0 overflow-hidden"):
             if band is not None:
                 ui.element("img").props(f'src="{band}" alt="{brand.EMBLEMS_ALT}"').classes("w-full block")
             with ui.column().classes("w-full p-8 gap-6"):
                 ui.label("Платформа ОРВ · модуль П-10").classes("text-3xl font-bold")
-                with ui.column().classes("w-full max-w-sm gap-4"):
+                with ui.column().classes("w-full gap-4"):
                     ui.label("Вход").classes("text-xl font-medium")
                     ui.label("Страница закрыта паролем. Доступ выдаёт владелец сервиса.").classes(
                         "text-sm text-gray-700"
@@ -1433,14 +1446,9 @@ def page_index(request: Request) -> None:
 
     with ui.column().classes("w-full items-center p-8"):
         with ui.card().classes("w-full max-w-2xl p-6 gap-4"):
-            ui.label("Карта гипотез по нормативному акту").classes("text-xl font-bold")
-            ui.label(
-                "Загрузите нормативный акт Москвы в формате .docx, .pdf или .doc. Сервис прогонит его "
-                "через двенадцать индикаторов эффективного регулирования и соберёт Excel "
-                "с картой гипотез и запросом показателей в орган-разработчик."
-            ).classes("text-sm text-gray-700")
-            ui.label("Время разбора зависит от документа и нагрузки сервиса.").classes("text-sm text-gray-600")
-
+            ui.label("Анализ по 12 индикаторам").classes("p10-title")
+            ui.label("Выберите акт и его тип, чтобы получить карту гипотез и запрос показателей.").classes("text-base")
+            ui.button("Выбрать файл", icon="upload_file", on_click=lambda: upload.run_method("pickFiles")).props("outline")
             upload = (
                 ui.upload(
                     on_upload=handle_upload,
@@ -1448,7 +1456,7 @@ def page_index(request: Request) -> None:
                     auto_upload=True,
                     max_files=1,
                     max_file_size=MAX_UPLOAD_BYTES,
-                    label="Перетащите файл акта или выберите его",
+                    label="Перетащите сюда DOCX, PDF или DOC",
                 )
                 # 27.10: шапка поля — светло-серая (была главным цветом — красная плашка читалась как ошибка)
                 .props(f'accept="{",".join(ACCEPTED_EXTENSIONS)}" flat bordered color=grey-2 text-color=ink')
@@ -1503,16 +1511,15 @@ def page_feedback(request: Request) -> None:
             if not rows:
                 ui.label("Замечаний пока нет.").classes("text-sm text-gray-600")
                 return
-            columns = [
-                {"name": "num", "label": "№", "field": "num", "align": "left"},
-                {"name": "at", "label": "Когда", "field": "at", "align": "left"},
-                {"name": "section", "label": "Где проблема", "field": "section", "align": "left"},
-                {"name": "text", "label": "Что не так", "field": "text", "align": "left"},
-                {"name": "where", "label": "Где был человек", "field": "where", "align": "left"},
-            ]
-            data = [{"num": r["num"], "at": r["at"].replace("T", " "), "section": r["section"], "text": r["text"],
-                     "where": problems.where_text(r)} for r in rows]
-            ui.table(columns=columns, rows=data, row_key="num").props("wrap-cells flat bordered").classes("w-full")
+            with ui.column().classes("p10-stack"):
+                for r in rows:
+                    with ui.column().classes("p10-listrow"):
+                        ui.label(f"№ {r['num']} · {r['section']} · {r['at'][:16].replace('T', ' ')}").classes("p10-meta")
+                        ui.label(r["text"]).classes("text-base whitespace-pre-wrap")
+                        if r.get("run_id"):
+                            ui.link("Открыть прогон", f"/run/{r['run_id']}")
+                        elif r.get("chat_id"):
+                            ui.link("Открыть беседу", f"/garant/{r['chat_id']}")
 
 
 @ui.page("/history")
@@ -1521,41 +1528,16 @@ def page_history(request: Request) -> None:
     _layout(_who(request))
     items = list_history()
 
-    with ui.column().classes("w-full items-center p-8"), ui.card().classes("w-full max-w-4xl p-0"):
-        with ui.column().classes("w-full p-5 gap-1"):
-            ui.label("История прогонов").classes("text-lg font-bold")
-            ui.label("Клик по строке открывает результат прогона.").classes(
-                "text-sm text-gray-600"
-            )
-        ui.separator()
-
+    with ui.column().classes("p10-section"), ui.card().classes("w-full p-6"):
+        ui.label("История прогонов").classes("p10-title")
         if not items:
-            ui.label("Прогонов пока нет.").classes("p-5 text-sm text-gray-600")
-            return
-
-        with ui.row().classes(
-            "w-full items-center flex-nowrap gap-4 px-5 py-2 text-xs text-gray-500"
-        ):
-            ui.label("Акт").classes("grow")
-            ui.label("Дата").classes("w-36")
-            ui.label("Длительность").classes("w-28")
-            ui.label("Статус").classes("w-24")
-
-        for item in items:
-            row = ui.row().classes(
-                "w-full items-center flex-nowrap gap-4 px-5 py-3 border-t "
-                "cursor-pointer hover:bg-gray-50"
-            )
-            with row:
-                ui.label(item.act_filename).classes("grow truncate")
-                ui.label(format_moment(item.started_at)).classes("w-36 text-sm text-gray-700")
-                ui.label(
-                    format_elapsed(item.duration_s) if item.duration_s is not None else "—"
-                ).classes("w-28 text-sm text-gray-700")
-                ui.label(item.status).classes(
-                    f"w-24 text-sm {_STATUS_CLASS.get(item.status, 'text-gray-700')}"
-                )
-            row.on("click", lambda _, target=item.run_id: ui.navigate.to(f"/run/{target}"))
+            ui.label("Прогонов пока нет.")
+        with ui.column().classes("p10-stack"):
+            for item in items:
+                with ui.column().classes("p10-listrow"):
+                    ui.link(item.act_filename, f"/run/{item.run_id}").classes("text-base")
+                    duration = format_elapsed(item.duration_s) if item.duration_s is not None else "—"
+                    ui.label(f"{format_moment(item.started_at)} · {duration} · {item.status}").classes("p10-meta")
 
 
 def main() -> None:

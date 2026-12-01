@@ -57,7 +57,7 @@ TOTAL_CELLS = {
 }
 
 
-def render(run_id: str) -> None:
+def render(run_id: str, download=None) -> None:
     try:
         meta = trace.load_json(run_id, trace.META_FILE, RunMeta)
         types = meta.act_types
@@ -70,6 +70,23 @@ def render(run_id: str) -> None:
         ui.label("Расчёты издержек").classes("text-xl font-bold")
         if state["outdated"]:
             ui.label("Карта гипотез изменилась. Расчёты нужно подготовить заново.").classes("text-red-700")
+            return
+        if sessions.is_closed(run_id):
+            ui.label("Завершённый прогон · только просмотр").classes("p10-meta")
+            if not state["items"]:
+                ui.label("Сохранённых расчётов нет.")
+            for item in state["items"]:
+                with ui.expansion(item["template"] + (" · подтверждён" if item["confirmed"] else " · черновик")).classes("p10-entry"):
+                    for f in calculate(item["template"], item["values"], item.get("extra_goods"))["fields"]:
+                        if f["kind"] == "input" or f["cell"] == TOTAL_CELLS[item["template"]]:
+                            title = INPUT_LABELS[item["template"]].get(f["cell"], "Итоговые издержки, ₽")
+                            value = "—" if f["value"] is None else f'{f["value"]:,.2f}'.replace(",", " ")
+                            ui.label(f"{title} · {value}")
+                            source = item.get("sources", {}).get(f["cell"])
+                            if source:
+                                ui.label(source).classes("p10-meta")
+            if download and any(i["confirmed"] for i in state["items"]):
+                ui.button("Скачать итоговый Excel", icon="download", on_click=download).props("outline")
             return
         if state["note"] and not state["items"]:
             ui.label(state["note"]).classes("text-sm")
@@ -227,6 +244,8 @@ def render(run_id: str) -> None:
                                     draw()
                                 ui.button("Добавить товар или услугу", on_click=add_good).props("flat")
 
+                if download and any(i["confirmed"] for i in state["items"]):
+                    ui.button("Скачать итоговый Excel", icon="download", on_click=download).props("unelevated")
         draw()
         names = [t["name"] for t in available]
         if names:

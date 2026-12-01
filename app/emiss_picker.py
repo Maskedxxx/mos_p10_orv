@@ -29,6 +29,7 @@ def picker(control, origin):
                     ui.notify("Выберите вид деятельности.")
                     return
                 button.disable()
+                button.props("loading")
                 year.disable()
                 industry.disable()
                 try:
@@ -43,11 +44,13 @@ def picker(control, origin):
                 except ValueError as exc:
                     ui.notify(str(exc), type="warning")
                 finally:
+                    button.props(remove="loading")
                     button.enable()
                     year.enable()
                     industry.enable()
             with ui.row():
                 button = ui.button("Подставить зарплату", on_click=apply)
+                button.bind_enabled_from(industry, "value", backward=bool)
                 ui.button("Отмена", on_click=dialog.close).props("flat")
         dialog.on("hide", lambda: dialog.delete())
         dialog.open()
