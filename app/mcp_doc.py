@@ -6,9 +6,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app import doc_edit
+from app import doc_edit, garant_rtf
 
 TOOLS = [
+    {"name": "prepare_garant_act", "description": "Получить полный акт ГАРАНТа в RTF для точечных правок и выдачи PDF. Одна выгрузка на акт в беседе. Возвращает document_id для read_document.",
+     "inputSchema": {"type": "object", "properties": {"topic": {"type": "integer", "minimum": 1}},
+                     "required": ["topic"], "additionalProperties": False}},
     {"name": "list_documents", "description": "Список приложенных Word-документов этой беседы: номер, имя и текущая версия. Другие форматы не редактируются.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "read_document", "description": "Читать текущую версию Word по абзацам и ячейкам таблиц. Вернёт номер документа, версию, номера блоков и точный текст; query ищет по тексту, иначе читает с start по 40 блоков. Перед правкой прочитай нужные места и используй точные данные ответа.",
@@ -22,6 +25,8 @@ TOOLS = [
 
 def call(name: str, args: dict):
     root = Path(os.environ["P10_CHAT_DIR"]).resolve()
+    if name == "prepare_garant_act":
+        return garant_rtf.prepare(root, args["topic"])
     if name == "list_documents":
         items = []
         for d in doc_edit.documents(root):

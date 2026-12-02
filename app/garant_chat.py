@@ -46,7 +46,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app import garant_limits, trace, config, doc_edit
+from app import garant_limits, trace, config, doc_edit, garant_rtf
 from app.chat_common import (
     CHAT_WHO, GARANT_OFF_NOTE, GARANT_TOOLS, NEW_SESSION_INSTRUCTION, SESSION_GONE, append_chat_file, read_chat_file,
     tool_step_text, turn_tools,
@@ -383,10 +383,10 @@ def _turn_tools(chat_id: str, n: int) -> tuple[list[dict], set[str]]:
     return turn_tools(run_dir(chat_run_id(chat_id)) / "turns", n)
 
 
-def _report_exports(chat_id: str, n: int, session: str | None) -> None:
+def _report_exports(chat_id: str, n: int, session: str | None, imports: int = 0) -> None:
     """Ход с выгрузками Гаранта — строка в беседу: сколько потрачено и сколько осталось на всех в этом месяце."""
     uses, errors = _turn_tools(chat_id, n)
-    spent = sum(1 for u in uses if u.get("status", "completed") == "completed" and str(u.get("name", "")).startswith("mcp__garant__garant_export")
+    spent = imports + sum(1 for u in uses if u.get("status", "completed") == "completed" and str(u.get("name", "")).startswith("mcp__garant__garant_export")
                 and str(u.get("id")) not in errors)
     if not spent:
         return
@@ -422,10 +422,11 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
     note = "" if garant else GARANT_OFF_NOTE
     if not garant:
         log_event(rid, "garant_unavailable", who="помощник", reason="нет рабочего файла токена Гаранта")
+    originals = set((run_dir(rid) / DOCS).glob("*.rtf"))
     context = shared_context(chat_id)
     revision = hashlib.sha256(context.encode("utf-8")).hexdigest()
     common = dict(run_id=rid, allowed_tools=ALLOWED_TOOLS_WEB, timeout_s=timeout_s, model=DIALOG_MODEL,
-                  shared_context=context, mcp_tools=(GARANT_TOOLS if garant else []) + DOC_TOOLS,
+                  shared_context=context, mcp_tools=(GARANT_TOOLS + ["mcp__p10doc__prepare_garant_act"] if garant else []) + DOC_TOOLS,
                   mcp_config=document_mcp_config(chat_id, garant), short_cache_ttl=False)   # кэш 1 час: человек думает между сообщениями дольше 5 минут
     cli = _load_session(chat_id)
     reset_reason = (session_reset_reason(cli) or ("изменился документ или инструкция" if cli.context_revision != revision else None)) if cli else None
@@ -458,7 +459,7 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
             log_event(rid, "garant_session_started", session_id=result.session_id)
     ok = result.ok and result.value is not None
     log_event(rid, "garant_turn", ok=ok, **usage.fields(), session_id=cli.session_id if cli else None)
-    _report_exports(chat_id, n, session)
+    _report_exports(chat_id, n, session, len(set((run_dir(rid) / DOCS).glob("*.rtf")) - originals))
     steps = [s for s in (tool_step_text(u.get("name", ""), u.get("input") or {}) for u in _turn_tools(chat_id, n)[0]) if s]
     if not ok:
         # Техническая причина — в журнал беседы; человеку — понятная фраза без английского
@@ -479,9 +480,19 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
             target, version, name, changes = doc_edit.apply(run_dir(rid), value.edits)
             folder = run_dir(rid) / FILES
             folder.mkdir(parents=True, exist_ok=True)
-            output = _free_path(folder, _safe_name(f"{Path(name).stem} — версия {version}"), "docx")
-            shutil.copyfile(target, output)
-            files.append({"name": output.name, "format": "docx"})
+            imported = value.edits[0].document_id > garant_rtf.OFFSET
+            fmt = "pdf" if imported else "docx"
+            output = _free_path(folder, _safe_name(f"{Path(name).stem} — версия {version}"), fmt)
+            if imported:
+                number = value.edits[0].document_id
+                original = folder / f"Акт ГАРАНТа {number - garant_rtf.OFFSET} — оригинал.pdf"
+                if not original.exists():
+                    garant_rtf.convert(target.parent / f"{number}.rtf", original)
+                garant_rtf.convert(target, output)
+                files.append({"name": original.name, "format": "pdf"})
+            else:
+                shutil.copyfile(target, output)
+            files.append({"name": output.name, "format": fmt})
             lines = [f"Документ «{name}» изменён. Версия {version}."]
             for change in changes:
                 if change["before"]:

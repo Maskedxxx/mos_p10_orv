@@ -751,7 +751,7 @@ class _CodexInvocation:
             allowed_methods = {
                 "garant": GARANT_ALL_TOOLS,
                 "p10run": ("list_artifacts", "read_artifact"),
-                "p10doc": ("list_documents", "read_document"),
+                "p10doc": ("list_documents", "read_document", "prepare_garant_act"),
                 "garantweb": ("garant_web",),
             }
             for tool in mcp_tools:

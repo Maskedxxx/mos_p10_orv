@@ -6,16 +6,18 @@ import re
 from copy import deepcopy
 from pathlib import Path
 
+from app import garant_rtf
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.table import Table
+from docx.text.hyperlink import Hyperlink
 from docx.text.paragraph import Paragraph
 
 
 def documents(root: Path) -> list[dict]:
     info = json.loads((root / "chat.json").read_text(encoding="utf-8"))
-    return [d for d in info.get("documents", []) if d.get("name", "").lower().endswith(".docx")]
+    return [d for d in info.get("documents", []) if d.get("name", "").lower().endswith(".docx")] + garant_rtf.imports(root)
 
 
 def current(root: Path, number: int) -> tuple[dict, Path, int]:
@@ -51,6 +53,8 @@ def blocks(container):
 
 def read(root: Path, number: int, query: str = "", start: int = 1) -> dict:
     doc, path, version = current(root, number)
+    if number > garant_rtf.OFFSET and not query.strip():
+        raise ValueError("Для акта ГАРАНТа укажите query: слова из изменяемого пункта или его номер.")
     items = list(blocks(Document(str(path))))
     if query:
         selected = [(i, p.text) for i, p in enumerate(items, 1) if query.casefold() in p.text.casefold()]
@@ -66,22 +70,26 @@ def read(root: Path, number: int, query: str = "", start: int = 1) -> dict:
 def _replace(paragraph: Paragraph, old: str, new: str) -> None:
     if not old or paragraph.text.count(old) != 1:
         raise ValueError("Фрагмент не найден или повторяется в этом абзаце; уточните место.")
-    runs = paragraph.runs
-    if "".join(r.text for r in runs) != paragraph.text:
-        raise ValueError("В выбранном месте есть сложная структура Word; автоматически изменить её нельзя.")
-    allowed = {qn("w:rPr"), qn("w:t")}
-    if any(any(child.tag not in allowed for child in run._r) for run in runs):
-        raise ValueError("В выбранном месте есть сложное оформление Word; автоматически изменить его нельзя.")
     first = paragraph.text.index(old)
     last = first + len(old)
+    allowed = {qn("w:rPr"), qn("w:t")}
     position = 0
-    inserted = False
-    for run in runs:
-        text = run.text
+    affected = []
+    for part in paragraph.iter_inner_content():
+        text = part.text
         left, right = position, position + len(text)
         position = right
         if right <= first or left >= last:
             continue
+        if isinstance(part, Hyperlink):
+            point = re.match(r"^\s*(\d+(?:\.\d+)*)\.", paragraph.text)
+            where = f"Пункт {point.group(1)}: " if point else ""
+            raise ValueError(where + "заменяемый фрагмент затрагивает ссылку.")
+        if any(child.tag not in allowed for child in part._r):
+            raise ValueError("В выбранном месте есть сложное оформление Word; автоматически изменить его нельзя.")
+        affected.append((part, text, left, right))
+    inserted = False
+    for run, text, left, right in affected:
         before = text[:max(0, first - left)]
         after = text[max(0, last - left):] if last < right else ""
         run.text = before + (new if not inserted else "") + after
@@ -103,12 +111,13 @@ def apply(root: Path, edits: list) -> tuple[Path, int, str, list[dict]]:
     paragraphs = list(blocks(document))
     seen = set()
     changes = []
-    for edit in edits:
+    for edit in sorted(edits, key=lambda item: item.action != "insert_after"):
         if edit.block_id < 1 or edit.block_id > len(paragraphs):
             raise ValueError("Указанный фрагмент документа не найден.")
-        if edit.block_id in seen:
+        key = (edit.block_id, edit.action == "insert_after")
+        if key in seen:
             raise ValueError("Для одного абзаца объедините изменения в одну правку.")
-        seen.add(edit.block_id)
+        seen.add(key)
         p = paragraphs[edit.block_id - 1]
         if p.text != edit.expected_text:
             raise ValueError("Текст документа изменился. Прочитайте его заново и повторите правку.")

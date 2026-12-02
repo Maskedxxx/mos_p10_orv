@@ -79,7 +79,7 @@ def test_turn_with_garant_gives_all_garant_tools(chat, monkeypatch):
     monkeypatch.setattr(garant_chat, "garant_available", lambda: True)
     calls = _fake_calls(monkeypatch, _ok(GarantTurn(reply="ок")))
     garant_chat.turn(chat, "найди акт")
-    assert calls[0]["mcp_tools"] == list(GARANT_ALL_TOOLS) + garant_chat.DOC_TOOLS
+    assert calls[0]["mcp_tools"] == list(GARANT_ALL_TOOLS) + ["mcp__p10doc__prepare_garant_act"] + garant_chat.DOC_TOOLS
     assert "СЛУЖЕБНО" not in calls[0]["document"]
 
 
@@ -328,3 +328,31 @@ def test_invalid_word_edit_reports_failure_without_saving_version(chat, monkeypa
     assert 'Не удалось изменить документ' in result.reply and not result.files
     root=garant_chat.run_dir(garant_chat.chat_run_id(chat))
     assert garant_chat.doc_edit.current(root,1)[2] == 0
+
+
+def test_garant_rtf_produces_original_and_amended_pdf(chat, monkeypatch):
+    from app import garant_rtf, doc_edit
+    from app.contracts import GarantDocumentEdit
+    import subprocess
+
+    root = garant_chat.run_dir(garant_chat.chat_run_id(chat))
+    folder = root / "docs"
+    folder.mkdir(exist_ok=True)
+    number = garant_rtf.OFFSET + 42
+    (folder / f"{number}.rtf").write_bytes(br"{\rtf1\ansi Initial text.\par Signature.}")
+    garant_rtf.prepare(root, 42)
+    block = doc_edit.read(root, number, "Initial")["blocks"][0]
+    common = dict(document_id=number, version=0, block_id=block["block_id"], expected_text=block["text"])
+    edits = [GarantDocumentEdit(**common, action="replace", old_text="Initial", new_text="Updated"),
+             GarantDocumentEdit(**common, action="insert_after", new_text="New paragraph.")]
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply="PDF", edits=edits)))
+    result = garant_chat.turn(chat, "Внеси поправки")
+    texts = []
+    for file in result.files:
+        assert file["format"] == "pdf"
+        path = garant_chat.file_path(chat, file["name"])
+        texts.append(subprocess.check_output(["pdftotext", path, "-"]).decode())
+    original, edited = texts
+    assert "Initial text." in original and "New paragraph." not in original
+    assert "Updated text." in edited and "New paragraph." in edited
+    assert all("Signature." in text for text in texts)
