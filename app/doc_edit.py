@@ -75,6 +75,8 @@ def _replace(paragraph: Paragraph, old: str, new: str) -> None:
     allowed = {qn("w:rPr"), qn("w:t")}
     position = 0
     affected = []
+    groups = []
+    cursor = 0
     for part in paragraph.iter_inner_content():
         text = part.text
         left, right = position, position + len(text)
@@ -82,18 +84,33 @@ def _replace(paragraph: Paragraph, old: str, new: str) -> None:
         if right <= first or left >= last:
             continue
         if isinstance(part, Hyperlink):
-            point = re.match(r"^\s*(\d+(?:\.\d+)*)\.", paragraph.text)
-            where = f"Пункт {point.group(1)}: " if point else ""
-            raise ValueError(where + "заменяемый фрагмент затрагивает ссылку.")
+            start = new.find(text)
+            if (not text or left < first or right > last or start < cursor
+                    or new.count(text) != 1):
+                point = re.match(r"^\s*(\d+(?:\.\d+)*)\.", paragraph.text)
+                where = f"Пункт {point.group(1)}: " if point else ""
+                raise ValueError(where + f"уточните, где сохранить ссылку «{text}».")
+            groups.append((affected, new[cursor:start], part))
+            affected = []
+            cursor = start + len(text)
+            continue
         if any(child.tag not in allowed for child in part._r):
             raise ValueError("В выбранном месте есть сложное оформление Word; автоматически изменить его нельзя.")
         affected.append((part, text, left, right))
-    inserted = False
-    for run, text, left, right in affected:
-        before = text[:max(0, first - left)]
-        after = text[max(0, last - left):] if last < right else ""
-        run.text = before + (new if not inserted else "") + after
-        inserted = True
+    groups.append((affected, new[cursor:], None))
+    previous_link = None
+    for runs, replacement, next_link in groups:
+        for index, (run, text, left, right) in enumerate(runs):
+            before = text[:max(0, first - left)]
+            after = text[max(0, last - left):] if last < right else ""
+            run.text = before + (replacement if index == 0 else "") + after
+        if not runs and replacement:
+            node = paragraph.add_run(replacement)._r
+            if next_link is not None:
+                next_link._hyperlink.addprevious(node)
+            else:
+                previous_link._hyperlink.addnext(node)
+        previous_link = next_link
 
 
 def apply(root: Path, edits: list) -> tuple[Path, int, str, list[dict]]:

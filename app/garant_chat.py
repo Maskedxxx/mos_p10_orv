@@ -330,19 +330,21 @@ def remove_document(chat_id: str, number: int, session: str | None = None) -> No
 
 
 def shared_context(chat_id: str) -> str:
-    """Инструкция и список Word; остальные приложенные документы — текстом как прежде."""
+    """Инструкция и полный извлечённый текст каждой пользовательской загрузки."""
     root = run_dir(chat_run_id(chat_id))
     parts = [PROMPT_GARANT_CHAT.read_text(encoding="utf-8").rstrip() + "\n"]
     docs = chat_info(chat_id).documents
     if not docs:
         parts.append("## ДОКУМЕНТЫ ПОЛЬЗОВАТЕЛЯ\n\nПользователь пока не приложил документов.\n")
     for d in docs:
+        text = (root / DOCS / f"{d.n:02d}.md").read_text(encoding="utf-8")
+        version = 0
         if d.name.lower().endswith(".docx"):
-            _, _, version = doc_edit.current(root, d.n)
-            parts.append(f"## WORD-ДОКУМЕНТ {d.n}: «{d.name}», версия {version}. Текст читай через p10doc.\n")
-        else:
-            text = (root / DOCS / f"{d.n:02d}.md").read_text(encoding="utf-8")
-            parts.append(f"## ДОКУМЕНТ ПОЛЬЗОВАТЕЛЯ {d.n}: «{d.name}»\n\n{text}\n")
+            _, path, version = doc_edit.current(root, d.n)
+            if version:
+                from docx import Document
+                text = "\n".join(p.text for p in doc_edit.blocks(Document(path)))
+        parts.append(f"## ДОКУМЕНТ ПОЛЬЗОВАТЕЛЯ {d.n}: «{d.name}», версия {version}\n\n{text}\n")
     return "\n".join(parts)
 
 
@@ -381,6 +383,59 @@ def resume_message(message: str, note: str = "") -> str:
 def _turn_tools(chat_id: str, n: int) -> tuple[list[dict], set[str]]:
     """Вызовы инструментов хода n (без дублей) и id вызовов с ошибкой — из turns/NNNN*.stream.jsonl (chat_common)."""
     return turn_tools(run_dir(chat_run_id(chat_id)) / "turns", n)
+
+
+def _operation_context(chat_id: str) -> str:
+    """Итоги исполнения доступны и при resume, и после потери сессии модели."""
+    root = run_dir(chat_run_id(chat_id))
+    records = []
+    pending = []
+    turn_number = 0
+    for message in read_chat(chat_id):
+        if message.role == "пользователь":
+            turn_number += 1
+        elif message.role == "сервис":
+            records.append({"ход": turn_number, "сервис": message.text})
+        elif message.role == "ассистент":
+            path = root / "turns" / f"{turn_number:04d}.operations.json"
+            if path.exists():
+                record = json.loads(path.read_text())
+                edits = record.pop("edit_commands", [])
+            else:
+                # Старые беседы: восстановить результат сервиса и команды из сохранённого ответа.
+                record = {"ход": turn_number, "файлы": [f.name if hasattr(f, "name") else f["name"]
+                                                         for f in message.files or []]}
+                uses, errors = _turn_tools(chat_id, turn_number)
+                record["инструменты"] = _tool_statuses(uses, errors)
+                edits = []
+                if message.text.startswith(("Не удалось изменить документ", "Документ «")) or message.mark == "сбой":
+                    record["результат"] = message.text.split("\n\n")[0]
+                if message.text.startswith("Не удалось изменить документ"):
+                    for raw in sorted((root / "turns").glob(f"{turn_number:04d}*.raw.json")):
+                        events = json.loads(raw.read_text())
+                        for event in events if isinstance(events, list) else []:
+                            item = event.get("item") or {}
+                            if item.get("type") == "agent_message":
+                                try:
+                                    edits = json.loads(item["text"]).get("edits", [])
+                                except (ValueError, AttributeError):
+                                    pass
+            if "применено" in record:
+                pending = [] if record["применено"] else edits
+            elif message.text.startswith("Не удалось изменить документ"):
+                pending = edits
+            elif message.text.startswith("Документ «") and "изменён. Версия" in message.text:
+                pending = []
+            records.append(record)
+    if not records:
+        return ""
+    return "История выполнения сервиса (по ходам):\n" + json.dumps(
+        {"история": records, "последние_неприменённые_правки": pending}, ensure_ascii=False)
+
+
+def _tool_statuses(uses, errors):
+    return [{"инструмент": u.get("name"), "статус": "ошибка" if str(u.get("id")) in errors
+             else u.get("status", "completed")} for u in uses]
 
 
 def _report_exports(chat_id: str, n: int, session: str | None, imports: int = 0) -> None:
@@ -422,6 +477,7 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
     note = "" if garant else GARANT_OFF_NOTE
     if not garant:
         log_event(rid, "garant_unavailable", who="помощник", reason="нет рабочего файла токена Гаранта")
+    note = "\n".join(filter(None, [note, _operation_context(chat_id)]))
     originals = set((run_dir(rid) / DOCS).glob("*.rtf"))
     context = shared_context(chat_id)
     revision = hashlib.sha256(context.encode("utf-8")).hexdigest()
@@ -460,12 +516,16 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
     ok = result.ok and result.value is not None
     log_event(rid, "garant_turn", ok=ok, **usage.fields(), session_id=cli.session_id if cli else None)
     _report_exports(chat_id, n, session, len(set((run_dir(rid) / DOCS).glob("*.rtf")) - originals))
-    steps = [s for s in (tool_step_text(u.get("name", ""), u.get("input") or {}) for u in _turn_tools(chat_id, n)[0]) if s]
+    uses, errors = _turn_tools(chat_id, n)
+    steps = [s for s in (tool_step_text(u.get("name", ""), u.get("input") or {}) for u in uses) if s]
+    status_file = run_dir(rid) / "turns" / f"{n:04d}.operations.json"
+    status = {"ход": n, "инструменты": _tool_statuses(uses, errors)}
     if not ok:
         # Техническая причина — в журнал беседы; человеку — понятная фраза без английского
         log_event(rid, "garant_turn_failed", error=(result.error or "")[:500])
         reply = ("Не получилось ответить: помощник не уложился во время или сервис модели не ответил. "
                  "Попробуйте ещё раз.")
+        _write_json(status_file, dict(status, результат=reply))
         append_chat(chat_id, "ассистент", reply, **usage.fields(), mark="сбой", steps=steps or None)
         return TurnResult(reply=reply, ok=False, cost_usd=cost, cost_known=usage.cost_known)
     if cli is not None:
@@ -500,11 +560,13 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
                 if change["after"]:
                     lines.append(f"Стало: {change['after']}")
             reply = "\n\n".join(lines)
+            status.update(применено=len(changes), версия=version)
             log_event(rid, "garant_word_edited", file=name, version=version, edits=len(changes))
         except (ValueError, OSError) as error:
             if target is not None:
                 target.unlink(missing_ok=True)
             reply = f"Не удалось изменить документ: {error}. Прежняя версия сохранена."
+            status.update(применено=0, ошибка=str(error), исходная_версия=value.edits[0].version)
             log_event(rid, "garant_word_edit_failed", error=str(error)[:300])
     for spec in ([] if value.edits else value.files):
         try:
@@ -512,6 +574,9 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
         except Exception as error:   # файл не собрался — ответ всё равно показываем, о файле — строкой сервиса
             log_event(rid, "garant_file_failed", name=spec.name, format=spec.format, error=str(error)[:300])
             failed.append(f"{spec.name}.{spec.format}")
+            status.setdefault("причины_ошибок_файлов", []).append(str(error)[:300])
+    status.update(файлы=files, ошибки_создания_файлов=failed, edit_commands=[e.model_dump() for e in value.edits])
+    _write_json(status_file, status)
     append_chat(chat_id, "ассистент", reply, sources=value.sources or None, files=files or None,
                 steps=steps or None, **usage.fields())
     if failed:

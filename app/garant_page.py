@@ -148,7 +148,9 @@ class _ChatView:
                     self._upload_cancel.set_visibility(False)
                 with ui.scroll_area().classes("w-full h-[55vh] border rounded") as self._scroll:
                     self._chat = ui.column().classes("w-full gap-2 p-2")
-                self._status = ui.label("").classes("text-sm text-ink")   # 27.10: «идёт» тёмно-серым
+                with ui.row().classes("items-center gap-2").props('role="status" aria-live="polite"'):
+                    self._agent_spinner = ui.spinner(size="sm").props('color=primary aria-hidden="true"')
+                    self._status = ui.label("").classes("text-sm text-ink")
                 with ui.row().classes("w-full items-end flex-nowrap gap-2"):
                     self._input = ui.textarea(placeholder="Сообщение помощнику (Ctrl+Enter — отправить)").props(
                         "autogrow outlined").classes("flex-grow")
@@ -170,6 +172,7 @@ class _ChatView:
             self._shown = len(chat)
             self._render_chat(chat)
         state = garant_chat.busy_state(self._chat_id)
+        self._agent_spinner.set_visibility(self._sending or state in ("в очереди", "ищет"))
         if self._reading:
             self._status.set_text("")
         elif state == "читает документ":
@@ -179,7 +182,7 @@ class _ChatView:
         elif state == "в очереди":
             self._status.set_text("Помощник ждёт очереди: сейчас отвечают в других беседах…")
         elif state == "ищет" or self._sending:
-            self._status.set_text("Помощник ищет… обычно до минуты, с поиском в Гаранте — дольше")
+            self._status.set_text("Помощник работает…")
         else:
             self._status.set_text("")
         free = state is None and not self._sending and not self._reading
@@ -309,6 +312,7 @@ class _ChatView:
                                     "Попробуйте ещё раз.", mark="сбой", session=self._who.session)
         finally:
             self._sending = False
+            self._tick()
 
     async def _on_upload(self, event: UploadEventArguments) -> None:
         name = event.file.name

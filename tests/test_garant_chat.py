@@ -131,7 +131,7 @@ def test_document_resets_session_and_goes_to_context(chat, monkeypatch):
     assert not (root / garant_chat.SESSION).exists()                  # следующий ход — новая сессия
     assert not (root / "01_document.md").exists()
     assert "Постановление 166-ПП.docx" in garant_chat.shared_context(chat)
-    assert "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1" not in garant_chat.shared_context(chat)
+    assert "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1" in garant_chat.shared_context(chat)
     assert (root / "docs/01.md").read_text() == "ТЕКСТ ПОСТАНОВЛЕНИЯ п. 1"
     assert garant_chat.read_chat(chat)[-1].mark == "документ"
     assert garant_chat.chat_info(chat).title == "привет"           # название уже было — не меняется
@@ -356,3 +356,22 @@ def test_garant_rtf_produces_original_and_amended_pdf(chat, monkeypatch):
     assert "Initial text." in original and "New paragraph." not in original
     assert "Updated text." in edited and "New paragraph." in edited
     assert all("Signature." in text for text in texts)
+
+
+def test_retry_receives_editor_failure_and_saved_commands(chat, monkeypatch):
+    from app.contracts import GarantDocumentEdit
+    command = GarantDocumentEdit(document_id=1, version=0, block_id=3, expected_text="Срок 5 дней.",
+                                action="replace", old_text="5", new_text="7")
+    calls = _fake_calls(monkeypatch, _ok(GarantTurn(reply="Подготовлено", edits=[command])),
+                        _ok(GarantTurn(reply="Повтор", edits=[command])))
+    def reject(*args):
+        raise ValueError("Пункт 4.7: уточните ссылку")
+    monkeypatch.setattr(garant_chat.doc_edit, "apply", reject)
+    garant_chat.turn(chat, "Внеси правку")
+    garant_chat.turn(chat, "Попробуй ещё раз")
+    request = calls[1]["instruction"]
+    assert calls[1]["resume_session_id"] == "sess-A"
+    record = json.loads(request.split("История выполнения сервиса (по ходам):\n")[1].split("\n\n##")[0])
+    assert record["история"][-1]["применено"] == 0
+    assert "4.7" in record["история"][-1]["ошибка"]
+    assert record["последние_неприменённые_правки"] == [command.model_dump()]
