@@ -542,6 +542,14 @@ def _exec(
                     entry["text"] = line.rstrip("\n")
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 f.flush()
+                if stream_path.parent.name == "turns" and stream_path.parent.parent.parent.name == "garant":
+                    try:
+                        from app import chat_activity
+                        chat_activity.event(stream_path.parent.parent, entry.get("event", {}))
+                    except Exception:
+                        # Ошибка отображения не должна прерывать чтение stdout модели.
+                        import logging
+                        logging.getLogger(__name__).exception("Не удалось обновить статус беседы")
 
     def read_err() -> None:
         stderr_parts.append(proc.stderr.read())
@@ -751,7 +759,7 @@ class _CodexInvocation:
             allowed_methods = {
                 "garant": GARANT_ALL_TOOLS,
                 "p10run": ("list_artifacts", "read_artifact"),
-                "p10doc": ("list_documents", "read_document", "prepare_garant_act"),
+                "p10doc": ("list_documents", "read_document", "prepare_garant_act", "edit_status", "track_items", "apply_changes", "inspect_page", "inspect_word", "inspect_links", "set_links", "prepare_section", "inspect_section", "update_section", "replace_section", "inspect_table", "insert_table_row", "export_document", "create_file"),
                 "garantweb": ("garant_web",),
             }
             for tool in mcp_tools:

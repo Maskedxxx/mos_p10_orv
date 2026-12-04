@@ -21,7 +21,7 @@ from nicegui import run as nicegui_run
 from nicegui import ui
 from nicegui.events import UploadEventArguments
 
-from app import garant_chat, garant_limits
+from app import garant_chat, garant_limits, chat_activity
 from app.actions import Who, log_action
 from app.config import ACCEPTED_EXTENSIONS, GARANT_LIMITS_CACHE_S, GARANT_POLL_S, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from app.trace import log_event
@@ -179,12 +179,13 @@ class _ChatView:
             self._status.set_text("Документ загружается в другой вкладке…")
         elif state == "удаляет документ":
             self._status.set_text("Удаляю документ…")
-        elif state == "в очереди":
-            self._status.set_text("Помощник ждёт очереди: сейчас отвечают в других беседах…")
-        elif state == "ищет" or self._sending:
-            self._status.set_text("Помощник работает…")
         else:
-            self._status.set_text("")
+            activity = chat_activity.read(garant_chat.run_dir(self._rid))
+            active = self._sending or state in ("ищет", "в очереди")
+            if active and activity.get("state") not in ("running", "queued"):
+                activity = {}
+            terminal = activity.get("state") in ("done", "partial", "waiting", "error")
+            self._status.set_text(chat_activity.label(activity) if active or terminal else "")
         free = state is None and not self._sending and not self._reading
         docs_key = (tuple((d.n, d.name) for d in docs), free)
         if docs_key != self._shown_docs:
@@ -279,7 +280,8 @@ class _ChatView:
                 with ui.chat_message(name="Помощник", sent=False, stamp=stamp).classes("w-full"):
                     ui.markdown(message.text)
                     if message.sources:
-                        ui.html(sources_html(message.sources), sanitize=False)
+                        with ui.expansion("Источники").classes("w-full"):
+                            ui.html(sources_html(message.sources), sanitize=False)
                     for f in message.files or []:
                         ui.button(f"Скачать «{f.name}»", icon="download",
                                   on_click=lambda name=f.name: self._download(name)).props("outline dense")

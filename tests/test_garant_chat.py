@@ -267,7 +267,7 @@ def test_file_path_stays_inside_files(chat):
 
 def test_turn_files_made_and_listed(chat, monkeypatch):
     spec = GarantFile(purpose="справка", name="Справка", format="docx", text=MD)
-    _fake_calls(monkeypatch, _ok(GarantTurn(reply="Сделал справку.", files=[spec])))
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply="Сделал справку.", attachments=[garant_chat.render_file(chat, spec)["name"]])))
     result = garant_chat.turn(chat, "сделай справку")
     assert result.files == [{"name": "Справка.docx", "format": "docx"}]
     assert [f.model_dump() for f in garant_chat.read_chat(chat)[-1].files] == [{"name": "Справка.docx", "format": "docx"}]
@@ -275,17 +275,9 @@ def test_turn_files_made_and_listed(chat, monkeypatch):
 
 
 def test_turn_file_failure_reported(chat, monkeypatch):
-    spec = GarantFile(purpose="справка", name="Справка", format="docx", text=MD)
-    _fake_calls(monkeypatch, _ok(GarantTurn(reply="Сделал.", files=[spec])))
-
-    def broken(chat_id, spec):
-        raise RuntimeError("disk")
-
-    monkeypatch.setattr(garant_chat, "render_file", broken)
-    garant_chat.turn(chat, "сделай справку")
-    chat_log = garant_chat.read_chat(chat)
-    assert chat_log[-2].role == "ассистент" and chat_log[-1].mark == "сбой"
-    assert "Справка.docx" in chat_log[-1].text
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply="Ответ", attachments=["нет.pdf"])))
+    result = garant_chat.turn(chat, "сделай справку")
+    assert not result.files and "недоступен" in result.reply
 
 
 def test_upload_error_messages():
@@ -296,38 +288,38 @@ def test_upload_error_messages():
     assert "пустой" in upload_error("акт.pdf", 0)
     assert "больше 20 МБ" in upload_error("акт.pdf", 21 * 1024 * 1024)
 
-def test_word_edits_apply_and_report_actual_result(chat, monkeypatch):
+def test_editor_recovers_in_same_chat(chat, monkeypatch):
+    from app.mcp_doc import call
     from io import BytesIO
     from docx import Document
-    from app.contracts import GarantDocumentEdit
-    document = Document(); document.add_paragraph('Срок 30 дней'); document.add_paragraph('Другая норма')
-    buf=BytesIO(); document.save(buf)
-    monkeypatch.setattr(garant_chat, 'convert_to_markdown', lambda path, rid: 'Срок 30 дней')
-    garant_chat.add_document(chat, 'тест.docx', buf.getvalue())
-    spec = GarantDocumentEdit(document_id=1,version=0,block_id=1,expected_text='Срок 30 дней',
-                              action='replace',old_text='30',new_text='15')
-    _fake_calls(monkeypatch, _ok(GarantTurn(reply='Правка подготовлена',edits=[spec])))
-    result = garant_chat.turn(chat, 'Измени срок')
-    assert 'Было: 30' in result.reply and 'Стало: 15' in result.reply and len(result.files) == 1
-    changed = Document(str(garant_chat.file_path(chat,result.files[0]['name'])))
-    assert [p.text for p in changed.paragraphs] == ['Срок 15 дней','Другая норма']
-    assert garant_chat.chat_info(chat).documents[0].name == 'тест.docx'
-
-
-def test_invalid_word_edit_reports_failure_without_saving_version(chat, monkeypatch):
-    from io import BytesIO
-    from docx import Document
-    from app.contracts import GarantDocumentEdit
-    document=Document(); document.add_paragraph('Срок 30 дней'); buf=BytesIO(); document.save(buf)
-    monkeypatch.setattr(garant_chat, 'convert_to_markdown', lambda path, rid: 'Срок 30 дней')
-    garant_chat.add_document(chat, 'тест.docx', buf.getvalue())
-    spec=GarantDocumentEdit(document_id=1,version=0,block_id=1,expected_text='Срок 30 дней',
-                            action='replace',old_text='40',new_text='15')
-    _fake_calls(monkeypatch, _ok(GarantTurn(reply='Срок изменён',edits=[spec])))
-    result=garant_chat.turn(chat,'Измени срок')
-    assert 'Не удалось изменить документ' in result.reply and not result.files
-    root=garant_chat.run_dir(garant_chat.chat_run_id(chat))
-    assert garant_chat.doc_edit.current(root,1)[2] == 0
+    doc = Document()
+    doc.add_paragraph("Срок 30 дней")
+    doc.add_paragraph("Срок 10 дней")
+    buf = BytesIO()
+    doc.save(buf)
+    monkeypatch.setattr(garant_chat, "convert_to_markdown", lambda *args: "Сроки")
+    garant_chat.add_document(chat, "акт.docx", buf.getvalue())
+    root = garant_chat.run_dir(garant_chat.chat_run_id(chat))
+    monkeypatch.setenv("P10_CHAT_DIR", str(root))
+    call("track_items", {"document_id": 1, "items": [
+        {"ref": ref, "status": "pending", "reason": ""} for ref in ["первый", "второй"]]})
+    def command(version, block, ref, old, new):
+        return {"document_id": 1, "version": version, "items": [ref], "changes": [
+            {"block_id": block, "action": "replace", "expected_text": doc.paragraphs[block-1].text,
+             "old_text": old, "new_text": new}]}
+    call("apply_changes", command(0, 1, "первый", "30", "15"))
+    with pytest.raises(ValueError):
+        call("apply_changes", command(1, 2, "второй", "40", "5"))
+    assert call("edit_status", {"document_id": 1})["version"] == 1
+    with pytest.raises(ValueError, match="непроверенные"):
+        call("export_document", {"document_id": 1, "version": 1, "include_original": False, "format": "docx"})
+    call("apply_changes", command(1, 2, "второй", "10", "5"))
+    with pytest.raises(ValueError):
+        call("apply_changes", command(1, 2, "второй", "10", "5"))
+    out = call("export_document", {"document_id": 1, "version": 2, "include_original": True, "format": "docx"})
+    assert len(out["files"]) == 2
+    paragraphs = Document(root / "files" / out["files"][1]).paragraphs
+    assert [p.text for p in paragraphs] == ["Срок 15 дней", "Срок 5 дней"]
 
 
 def test_garant_rtf_produces_original_and_amended_pdf(chat, monkeypatch):
@@ -345,7 +337,12 @@ def test_garant_rtf_produces_original_and_amended_pdf(chat, monkeypatch):
     common = dict(document_id=number, version=0, block_id=block["block_id"], expected_text=block["text"])
     edits = [GarantDocumentEdit(**common, action="replace", old_text="Initial", new_text="Updated"),
              GarantDocumentEdit(**common, action="insert_after", new_text="New paragraph.")]
-    _fake_calls(monkeypatch, _ok(GarantTurn(reply="PDF", edits=edits)))
+    from app.mcp_doc import call
+    monkeypatch.setenv("P10_CHAT_DIR", str(root))
+    call("apply_changes", {"document_id": number, "version": 0, "items": ["1","2"],
+                           "changes": [e.model_dump(exclude={"document_id","version"}) for e in edits]})
+    out = call("export_document", {"document_id": number, "version": 1, "format": "pdf", "include_original": True})
+    _fake_calls(monkeypatch, _ok(GarantTurn(reply="Готово", attachments=out["files"])))
     result = garant_chat.turn(chat, "Внеси поправки")
     texts = []
     for file in result.files:
@@ -358,20 +355,35 @@ def test_garant_rtf_produces_original_and_amended_pdf(chat, monkeypatch):
     assert all("Signature." in text for text in texts)
 
 
-def test_retry_receives_editor_failure_and_saved_commands(chat, monkeypatch):
-    from app.contracts import GarantDocumentEdit
-    command = GarantDocumentEdit(document_id=1, version=0, block_id=3, expected_text="Срок 5 дней.",
-                                action="replace", old_text="5", new_text="7")
-    calls = _fake_calls(monkeypatch, _ok(GarantTurn(reply="Подготовлено", edits=[command])),
-                        _ok(GarantTurn(reply="Повтор", edits=[command])))
-    def reject(*args):
-        raise ValueError("Пункт 4.7: уточните ссылку")
-    monkeypatch.setattr(garant_chat.doc_edit, "apply", reject)
-    garant_chat.turn(chat, "Внеси правку")
-    garant_chat.turn(chat, "Попробуй ещё раз")
-    request = calls[1]["instruction"]
-    assert calls[1]["resume_session_id"] == "sess-A"
-    record = json.loads(request.split("История выполнения сервиса (по ходам):\n")[1].split("\n\n##")[0])
-    assert record["история"][-1]["применено"] == 0
-    assert "4.7" in record["история"][-1]["ошибка"]
-    assert record["последние_неприменённые_правки"] == [command.model_dump()]
+def test_remaining_work_continues_before_reply(chat, monkeypatch):
+    partial = GarantTurn(reply="Проверена часть", remaining=["второй раздел"])
+    finished = GarantTurn(reply="Оба раздела проверены. Уточните ссылку.")
+    calls = _fake_calls(monkeypatch, _ok(partial), _ok(finished))
+    result = garant_chat.turn(chat, "Проверь весь документ")
+    assert len(calls) == 2 and "второй раздел" in calls[1]["instruction"]
+    assert finished.reply in result.reply
+
+
+def test_unchecked_journal_items_trigger_continuation(chat, monkeypatch):
+    from app.mcp_doc import call
+    from io import BytesIO
+    from docx import Document
+    buf = BytesIO()
+    doc = Document()
+    doc.add_paragraph("Основание")
+    doc.save(buf)
+    monkeypatch.setattr(garant_chat, "convert_to_markdown", lambda *args: "Основание")
+    garant_chat.add_document(chat, "тест.docx", buf.getvalue())
+    monkeypatch.setenv("P10_CHAT_DIR", str(garant_chat.run_dir(garant_chat.chat_run_id(chat))))
+    instructions = []
+    def agent(instruction, *args, **kwargs):
+        instructions.append(instruction)
+        if len(instructions) == 1:
+            call("track_items", {"document_id":1, "items":[{"ref":"раздел", "status":"pending", "reason":""}]})
+            return _ok(GarantTurn(reply="Проверено"))
+        call("track_items", {"document_id":1, "items":[{"ref":"раздел", "status":"skipped", "reason":"неясен адресат"}]})
+        return _ok(GarantTurn(reply="Раздел пропущен: неясен адресат."))
+    monkeypatch.setattr(garant_chat, "call", agent)
+    result = garant_chat.turn(chat, "Проверь документ, неоднозначное пропусти")
+    assert len(instructions) == 2 and "раздел" in instructions[1]
+    assert "неясен адресат" in result.reply

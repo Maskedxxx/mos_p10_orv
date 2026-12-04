@@ -43,10 +43,11 @@ import secrets
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app import garant_limits, trace, config, doc_edit, garant_rtf
+from app import garant_limits, trace, config, doc_edit, garant_rtf, chat_editor, chat_activity
 from app.chat_common import (
     CHAT_WHO, GARANT_OFF_NOTE, GARANT_TOOLS, NEW_SESSION_INSTRUCTION, SESSION_GONE, append_chat_file, read_chat_file,
     tool_step_text, turn_tools,
@@ -67,7 +68,7 @@ SESSION = "session.json"
 FILES = "files"
 DOCS = "docs"
 FILE_FORMATS = ("docx", "xlsx", "md", "pdf")
-DOC_TOOLS = ["mcp__p10doc__list_documents", "mcp__p10doc__read_document"]
+DOC_TOOLS = ["mcp__p10doc__" + name for name in ("list_documents", "read_document", "edit_status", "track_items", "apply_changes", "inspect_page", "inspect_word", "inspect_links", "set_links", "prepare_section", "inspect_section", "update_section", "replace_section", "inspect_table", "insert_table_row", "export_document", "create_file")]
 _CHAT_ID_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
 
 _SLOTS = threading.BoundedSemaphore(GARANT_MAX_PARALLEL_TURNS)
@@ -82,6 +83,7 @@ class TurnResult:
     cost_usd: float = 0.0
     cost_known: bool = True
     files: list[dict] = field(default_factory=list)
+    state: str = "done"
 
 
 # ---- Беседы: папки и реплики ----
@@ -341,7 +343,11 @@ def shared_context(chat_id: str) -> str:
         version = 0
         if d.name.lower().endswith(".docx"):
             _, path, version = doc_edit.current(root, d.n)
-            if version:
+            if version and path.suffix == ".pdf":
+                import pymupdf
+                with pymupdf.open(path) as pdf:
+                    text = "\n".join(page.get_text() for page in pdf)
+            elif version:
                 from docx import Document
                 text = "\n".join(p.text for p in doc_edit.blocks(Document(path)))
         parts.append(f"## ДОКУМЕНТ ПОЛЬЗОВАТЕЛЯ {d.n}: «{d.name}», версия {version}\n\n{text}\n")
@@ -459,6 +465,8 @@ def turn(chat_id: str, message: str, *, session: str | None = None, timeout_s: i
     _start_busy(chat_id, "в очереди")
     try:
         rid = chat_run_id(chat_id)
+        root = run_dir(rid)
+        chat_activity.update(root, "queued", "Ожидает очереди")
         history = read_chat(chat_id)[-HISTORY_MESSAGES:]
         n = sum(1 for m in read_chat(chat_id) if m.role == "пользователь") + 1
         append_chat(chat_id, "пользователь", message, session=session)
@@ -466,13 +474,26 @@ def turn(chat_id: str, message: str, *, session: str | None = None, timeout_s: i
             _update_info(chat_id, title=message.strip().splitlines()[0][:80])
         with _SLOTS:
             _set_busy(chat_id, "ищет")
-            return _turn(chat_id, rid, message, history, n, session, timeout_s)
+            chat_activity.update(root, "running", "Помощник обрабатывает запрос")
+            try:
+                result = _turn(chat_id, rid, message, history, n, session, timeout_s)
+            except Exception:
+                chat_activity.update(root, "error", "Работа прервана", chat_activity.read(root).get("progress"))
+                raise
+            state = result.state if result.ok else "error"
+            action = {"done": "Ответ готов", "waiting": "Нужно уточнение", "partial": "Работа остановлена до завершения",
+                      "error": "Не удалось выполнить запрос"}[state]
+            chat_activity.update(root, state, action, chat_activity.read(root).get("progress"))
+            return result
     finally:
         _set_busy(chat_id, None)
 
 
 def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, session: str | None,
           timeout_s: int) -> TurnResult:
+    root = run_dir(rid)
+    baseline = chat_editor.journals(root)
+    deadline = time.monotonic() + timeout_s
     garant = garant_available()
     note = "" if garant else GARANT_OFF_NOTE
     if not garant:
@@ -513,6 +534,53 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
         if result.ok and result.value is not None and result.session_id:
             cli = CliSession(session_id=result.session_id, started=_now(), **cli_result_fields(result))
             log_event(rid, "garant_session_started", session_id=result.session_id)
+    part = 0
+    previous = baseline
+    value = result.value if result.ok else None
+    while True:
+        current = chat_editor.journals(root)
+        active = [doc for number, doc in current.items() if baseline.get(number) != doc]
+        pending = [f"{doc['document_id']}: {ref}" for doc in active for ref, item in doc["items"].items()
+                   if item["status"] == "pending"]
+        draft_requested = value and any(" — черновик версия " in name for name in value.attachments)
+        if value and pending and not draft_requested:
+            value = value.model_copy(update={"remaining": list(dict.fromkeys(value.remaining + pending))})
+        progressed = any(previous.get(number, {}).get("version", 0) < doc["version"] or
+                         set(previous.get(number, {}).get("items", {})) < set(doc["items"]) or
+                         any(item.get("status") == "skipped" and
+                             previous.get(number, {}).get("items", {}).get(ref, {}).get("status") != "skipped"
+                             for ref, item in doc["items"].items()) for number, doc in current.items())
+        if value and not value.remaining:
+            break
+        if not value and not (progressed and active):
+            break
+        if progressed:
+            deadline = time.monotonic() + timeout_s
+        seconds = int(deadline - time.monotonic())
+        if seconds <= 0:
+            break
+        previous = current
+        part += 1
+        instruction = ("Продолжи поручение с сохранённой рабочей версии. Используй журнал edit_status. "
+                       "Проверь оставшийся объём и подготовь запрошенный результат.\n" +
+                       json.dumps(value.remaining if value else pending, ensure_ascii=False))
+        if result.ok and result.session_id and cli is not None:
+            cli = cli.model_copy(update=cli_result_fields(result))
+            follow = call(instruction, None, GarantTurn, trace_name=f"turns/{n:04d}.part{part:04d}.raw.json",
+                          resume_session_id=cli.session_id, resume_cost_base=cli.cost_reported or 0,
+                          **resume_arguments(cli), **dict(common, timeout_s=seconds))
+        else:
+            follow = call(NEW_SESSION_INSTRUCTION, build_document(message, history, note + "\n" + instruction),
+                          GarantTurn, trace_name=f"turns/{n:04d}.part{part:04d}.raw.json",
+                          **dict(common, timeout_s=seconds))
+            if follow.ok and follow.session_id:
+                cli = CliSession(session_id=follow.session_id, started=_now(), **cli_result_fields(follow))
+        usage.add(follow)
+        cost += follow.cost_usd
+        if not follow.ok and value is not None:
+            break
+        result = follow
+        value = result.value if result.ok else None
     ok = result.ok and result.value is not None
     log_event(rid, "garant_turn", ok=ok, **usage.fields(), session_id=cli.session_id if cli else None)
     _report_exports(chat_id, n, session, len(set((run_dir(rid) / DOCS).glob("*.rtf")) - originals))
@@ -531,58 +599,21 @@ def _turn(chat_id: str, rid: str, message: str, history: list[dict], n: int, ses
     if cli is not None:
         _write_json(run_dir(rid) / SESSION, cli.model_copy(update={"last_turn": _now(), "context_revision": revision, **cli_result_fields(result)})
                     .model_dump(mode="json", exclude_none=True))
-    value = result.value
-    files, failed = [], []
+    files = []
     reply = value.reply
-    if value.edits:
-        target = None
-        try:
-            target, version, name, changes = doc_edit.apply(run_dir(rid), value.edits)
-            folder = run_dir(rid) / FILES
-            folder.mkdir(parents=True, exist_ok=True)
-            imported = value.edits[0].document_id > garant_rtf.OFFSET
-            fmt = "pdf" if imported else "docx"
-            output = _free_path(folder, _safe_name(f"{Path(name).stem} — версия {version}"), fmt)
-            if imported:
-                number = value.edits[0].document_id
-                original = folder / f"Акт ГАРАНТа {number - garant_rtf.OFFSET} — оригинал.pdf"
-                if not original.exists():
-                    garant_rtf.convert(target.parent / f"{number}.rtf", original)
-                garant_rtf.convert(target, output)
-                files.append({"name": original.name, "format": "pdf"})
-            else:
-                shutil.copyfile(target, output)
-            files.append({"name": output.name, "format": fmt})
-            lines = [f"Документ «{name}» изменён. Версия {version}."]
-            for change in changes:
-                if change["before"]:
-                    lines.append(f"Было: {change['before']}")
-                if change["after"]:
-                    lines.append(f"Стало: {change['after']}")
-            reply = "\n\n".join(lines)
-            status.update(применено=len(changes), версия=version)
-            log_event(rid, "garant_word_edited", file=name, version=version, edits=len(changes))
-        except (ValueError, OSError) as error:
-            if target is not None:
-                target.unlink(missing_ok=True)
-            reply = f"Не удалось изменить документ: {error}. Прежняя версия сохранена."
-            status.update(применено=0, ошибка=str(error), исходная_версия=value.edits[0].version)
-            log_event(rid, "garant_word_edit_failed", error=str(error)[:300])
-    for spec in ([] if value.edits else value.files):
-        try:
-            files.append(render_file(chat_id, spec))
-        except Exception as error:   # файл не собрался — ответ всё равно показываем, о файле — строкой сервиса
-            log_event(rid, "garant_file_failed", name=spec.name, format=spec.format, error=str(error)[:300])
-            failed.append(f"{spec.name}.{spec.format}")
-            status.setdefault("причины_ошибок_файлов", []).append(str(error)[:300])
-    status.update(файлы=files, ошибки_создания_файлов=failed, edit_commands=[e.model_dump() for e in value.edits])
-    _write_json(status_file, status)
+    for name in dict.fromkeys(value.attachments):
+        path = file_path(chat_id, name) if Path(name).name == name else None
+        if path is None:
+            reply += f"\n\nФайл «{name}» недоступен."
+        elif not value.remaining:
+            files.append({"name": path.name, "format": path.suffix[1:]})
+    if value.remaining:
+        reply += "\n\nПроверка не завершена. Осталось: " + "; ".join(value.remaining)
+    _write_json(status_file, dict(status, файлы=files, осталось=value.remaining, результат=reply))
     append_chat(chat_id, "ассистент", reply, sources=value.sources or None, files=files or None,
                 steps=steps or None, **usage.fields())
-    if failed:
-        append_chat(chat_id, "сервис", "Не удалось собрать файл: " + ", ".join(failed)
-                    + ". Попросите помощника сделать его ещё раз или в другом формате.", mark="сбой", session=session)
-    return TurnResult(reply=reply, ok=True, cost_usd=cost, cost_known=usage.cost_known, files=files)
+    return TurnResult(reply=reply, ok=True, cost_usd=cost, cost_known=usage.cost_known, files=files,
+                      state="partial" if value.remaining else "waiting" if value.needs_input else "done")
 
 
 # ---- Файлы на скачивание ----
