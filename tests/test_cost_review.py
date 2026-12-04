@@ -107,3 +107,34 @@ def test_multiple_calculations_share_one_sheet_and_formulas_are_shifted(tmp_runs
     assert sheet["C30"].value == "=C18*(C21+C29)"
     assert sheet["F18"].value == "Услуга"
     assert all(cell.font.sz == 14 for row in sheet.iter_rows() for cell in row if cell.value is not None)
+
+
+def test_closed_history_allows_edit_and_new_calculation(tmp_runs_dir):
+    from app import sessions
+    rid = "history_costs"
+    root = trace.run_dir(rid)
+    root.mkdir(parents=True)
+    (root / "06_map.json").write_text('{"rows":[]}')
+    state = cost_review.review(rid, ["предоставление госуслуги"])
+    state["items"].append({"template":"3. Предоставление документов",
+                          "values":{"C3":100,"C4":2,"C6":100000},
+                          "sources":{},"confirmed":True,"basis":"заявки"})
+    cost_review.save_items(rid,state)
+    summary = {"closed_at":"2026-12-04T10:00:00","version":1}
+    (root / trace.SESSION_SUMMARY_FILE).write_text(json.dumps(summary))
+    assert sessions.is_closed(rid)
+    reopened = cost_review.review(rid,["предоставление госуслуги"])
+    reopened["items"][0]["values"]["C3"] = 120
+    reopened["items"].append({"template":"2. Ознакомление с НПА","values":{},
+                              "sources":{},"confirmed":False})
+    cost_review.save_items(rid,reopened)
+    assert not sessions.is_closed(rid)
+    assert json.loads((root / "sessions/01.json").read_text()) == summary
+    restored = cost_review.review(rid,["предоставление госуслуги"])
+    assert len(restored["items"]) == 2 and restored["items"][0]["values"]["C3"] == 120
+    book = Workbook()
+    path = root / "08_result.xlsx"
+    book.save(path)
+    output = load_workbook(BytesIO(cost_review.excel_with_costs(rid,path)))
+    assert output["Расчёты"]["C3"].value == 120
+    assert "Расчёты" not in load_workbook(path).sheetnames

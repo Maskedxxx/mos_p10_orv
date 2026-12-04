@@ -6,7 +6,7 @@ import re
 
 from nicegui import ui
 
-from app import cost_review, sessions, trace
+from app import cost_review, trace
 from app.emiss_picker import picker
 from app.contracts import RunMeta
 from app.cost_calculator import calculate, for_act_types
@@ -70,23 +70,6 @@ def render(run_id: str, download=None) -> None:
         ui.label("Расчёты издержек").classes("text-xl font-bold")
         if state["outdated"]:
             ui.label("Карта гипотез изменилась. Расчёты нужно подготовить заново.").classes("text-red-700")
-            return
-        if sessions.is_closed(run_id):
-            ui.label("Завершённый прогон · только просмотр").classes("p10-meta")
-            if not state["items"]:
-                ui.label("Сохранённых расчётов нет.")
-            for item in state["items"]:
-                with ui.expansion(item["template"] + (" · подтверждён" if item["confirmed"] else " · черновик")).classes("p10-entry"):
-                    for f in calculate(item["template"], item["values"], item.get("extra_goods"))["fields"]:
-                        if f["kind"] == "input" or f["cell"] == TOTAL_CELLS[item["template"]]:
-                            title = INPUT_LABELS[item["template"]].get(f["cell"], "Итоговые издержки, ₽")
-                            value = "—" if f["value"] is None else f'{f["value"]:,.2f}'.replace(",", " ")
-                            ui.label(f"{title} · {value}")
-                            source = item.get("sources", {}).get(f["cell"])
-                            if source:
-                                ui.label(source).classes("p10-meta")
-            if download and any(i["confirmed"] for i in state["items"]):
-                ui.button("Скачать итоговый Excel", icon="download", on_click=download).props("outline")
             return
         if state["note"] and not state["items"]:
             ui.label(state["note"]).classes("text-sm")
@@ -195,9 +178,6 @@ def render(run_id: str, download=None) -> None:
 
                         def update(confirm: bool, index=index, controls=controls, basis=basis,
                                    goods_controls=goods_controls, salaries=salaries):
-                            if sessions.is_closed(run_id):
-                                ui.notify("Сессия завершена. Расчёты доступны только для просмотра.", type="warning")
-                                return
                             current = state["items"][index]
                             previous = current["values"]
                             updated = {key: control.value for key, control in controls.items()
@@ -251,8 +231,8 @@ def render(run_id: str, download=None) -> None:
         if names:
             select = ui.select(names, label="Добавить расчёт вручную").classes("w-full")
             def add():
-                if sessions.is_closed(run_id) or not select.value:
-                    ui.notify("Выберите доступный шаблон в открытой сессии.", type="warning")
+                if not select.value:
+                    ui.notify("Выберите шаблон расчёта.", type="warning")
                     return
                 state["items"].append({"template": select.value, "map_row": None, "reason": "",
                                        "values": {}, "sources": {}, "confirmed": False})

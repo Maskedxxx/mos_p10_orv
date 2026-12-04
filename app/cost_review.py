@@ -77,6 +77,8 @@ def save_items(run_id: str, state: dict) -> None:
                 raise ValueError("Выберите: субъекты регулирования или заявки.")
             if any(not str(g.get("name") or "").strip() for g in item.get("extra_goods", [])):
                 raise ValueError("Укажите названия дополнительных товаров или услуг.")
+        from app.sessions import reopen_session
+        reopen_session(run_id)
         state["revision"] = state.get("revision", 0) + 1
         save_json(run_id, REVIEW, {k: v for k, v in state.items() if k != "outdated"})
 
